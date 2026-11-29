@@ -353,11 +353,12 @@ function App() {
     setTimeout(() => setToast(""), 4000);
   };
 
-  const routeRecalculationBody = (origin, routeId) => {
+  const routeRecalculationBody = (origin, routeId, preferredDeliveryId = null) => {
     const preference = preferredDelivery.current;
-    const deliveryId = String(preference.routeId) === String(routeId)
+    const deliveryId = preferredDeliveryId
+      || (String(preference.routeId) === String(routeId)
       ? preference.deliveryId
-      : localStorage.getItem(`rota_preferred_delivery_${routeId}`);
+      : localStorage.getItem(`rota_preferred_delivery_${routeId}`));
     return {
       ...(origin || {}),
       ...(deliveryId ? { deliveryId } : {})
@@ -694,7 +695,7 @@ function App() {
     }
   };
 
-  const refreshRoute = async (origin = gps || routeOrigin || start, showSuccess = false) => {
+  const refreshRoute = async (origin = gps || routeOrigin || start, showSuccess = false, preferredDeliveryId = null) => {
     if (!route?.id) {
       notify("Gere uma rota antes de reavaliar o caminho.");
       return null;
@@ -707,8 +708,12 @@ function App() {
     try {
       const data = await api(`/api/routes/${route.id}/recalculate`, {
         method: "POST",
-        body: JSON.stringify(routeRecalculationBody(origin, route.id))
+        body: JSON.stringify(routeRecalculationBody(origin, route.id, preferredDeliveryId))
       });
+      if (preferredDeliveryId) {
+        preferredDelivery.current = { routeId: route.id, deliveryId: String(preferredDeliveryId) };
+        localStorage.setItem(`rota_preferred_delivery_${route.id}`, String(preferredDeliveryId));
+      }
       setRoute(data.route);
       setDeliveries((current) => mergeRouteDeliveries(current, data.deliveries, route.id));
       setGeometry(data.geometry);
@@ -765,7 +770,7 @@ function App() {
       const origin = { latitude: position.coords.latitude, longitude: position.coords.longitude };
       setGps(origin);
       setGpsUpdatedAt(new Date());
-      const data = await refreshRoute(origin);
+      const data = await refreshRoute(origin, false, next.id);
       if (!data || navigationSession.current !== sessionId) return;
       setNavigationActive(true);
 

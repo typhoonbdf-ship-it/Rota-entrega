@@ -272,6 +272,7 @@ function App() {
   const watchId = useRef(null);
   const lastGpsRecalculation = useRef(null);
   const recalculationInProgress = useRef(false);
+  const preferredDelivery = useRef({ routeId: null, deliveryId: null });
 
   const [startForm, setStartForm] = useState({ cep: "", number: "" });
   const [startResults, setStartResults] = useState([]);
@@ -319,6 +320,18 @@ function App() {
         || routes.find((item) => item.status === "planned" && d.some((delivery) => delivery.route_id === item.id && delivery.status === "pending"));
       if (currentRoute) {
         setRoute(currentRoute);
+        const storedPreferredId = localStorage.getItem(`rota_preferred_delivery_${currentRoute.id}`);
+        const storedPreferenceIsPending = d.some((delivery) =>
+          String(delivery.id) === storedPreferredId
+          && delivery.route_id === currentRoute.id
+          && delivery.status === "pending"
+        );
+        if (storedPreferenceIsPending) {
+          preferredDelivery.current = { routeId: currentRoute.id, deliveryId: storedPreferredId };
+        } else {
+          localStorage.removeItem(`rota_preferred_delivery_${currentRoute.id}`);
+          preferredDelivery.current = { routeId: null, deliveryId: null };
+        }
         const pendingForRoute = d
           .filter((delivery) => delivery.route_id === currentRoute.id && delivery.status === "pending")
           .sort((first, second) => (first.position || 999) - (second.position || 999));
@@ -338,6 +351,26 @@ function App() {
   const notify = (message) => {
     setToast(message);
     setTimeout(() => setToast(""), 4000);
+  };
+
+  const routeRecalculationBody = (origin, routeId) => {
+    const preference = preferredDelivery.current;
+    const deliveryId = String(preference.routeId) === String(routeId)
+      ? preference.deliveryId
+      : localStorage.getItem(`rota_preferred_delivery_${routeId}`);
+    return {
+      ...(origin || {}),
+      ...(deliveryId ? { deliveryId } : {})
+    };
+  };
+
+  const clearPreferredDelivery = (routeId, deliveryId) => {
+    const preference = preferredDelivery.current;
+    if (String(preference.routeId) === String(routeId) && String(preference.deliveryId) === String(deliveryId)) {
+      preferredDelivery.current = { routeId: null, deliveryId: null };
+    }
+    const storageKey = `rota_preferred_delivery_${routeId}`;
+    if (localStorage.getItem(storageKey) === String(deliveryId)) localStorage.removeItem(storageKey);
   };
 
   const geocode = async (address, destination = "start") => {
@@ -418,6 +451,7 @@ function App() {
 
   const removeDelivery = async (id) => {
     await api(`/api/deliveries/${id}`, { method: "DELETE" });
+    if (route?.id) clearPreferredDelivery(route.id, id);
     setDeliveries((current) => current.filter((d) => d.id !== id));
   };
 
@@ -430,6 +464,7 @@ function App() {
       });
       setDeliveries((current) => current.map((item) => item.id === delivery.id ? updated : item));
       if (route?.id && delivery.route_id === route.id) {
+        if (status !== "pending") clearPreferredDelivery(route.id, delivery.id);
         const remaining = deliveries.some((item) => item.id !== delivery.id && item.route_id === route.id && item.status === "pending")
           || status === "pending";
         if (remaining) {
@@ -439,7 +474,7 @@ function App() {
           });
           const recalc = await api(`/api/routes/${route.id}/recalculate`, {
             method: "POST",
-            body: JSON.stringify(gps || routeOrigin || start || {})
+            body: JSON.stringify(routeRecalculationBody(gps || routeOrigin || start || {}, route.id))
           });
           setRoute(recalc.route);
           setDeliveries((current) => mergeRouteDeliveries(current, recalc.deliveries, route.id));
@@ -476,11 +511,10 @@ function App() {
     try {
       const data = await api(`/api/routes/${route.id}/recalculate`, {
         method: "POST",
-        body: JSON.stringify({
-          ...(gps || routeOrigin || start || {}),
-          deliveryId: delivery.id
-        })
+        body: JSON.stringify({ ...(gps || routeOrigin || start || {}), deliveryId: delivery.id })
       });
+      preferredDelivery.current = { routeId: route.id, deliveryId: String(delivery.id) };
+      localStorage.setItem(`rota_preferred_delivery_${route.id}`, String(delivery.id));
       setRoute(data.route);
       setDeliveries((current) => mergeRouteDeliveries(current, data.deliveries, data.route.id));
       setGeometry(data.geometry);
@@ -554,7 +588,7 @@ function App() {
 
   const generateRoute = () => {
     if (!deliveries.some((d) => d.status === "pending")) return notify("Cadastre ao menos uma entrega pendente.");
-    setRouteStartMode(start ? "saved" : "other");
+    setRouteStartMode(start ? "saved" : gps ? "gps" : "other");
     setRouteStartForm({ cep: "", number: "" });
     setRouteStartResults([]);
     setRouteStartPreview(null);
@@ -573,8 +607,13 @@ function App() {
   };
 
   const createRoute = async () => {
-    const origin = routeStartMode === "other" ? routeStartPreview : null;
+    const origin = routeStartMode === "other"
+      ? routeStartPreview
+      : routeStartMode === "gps"
+        ? gps && { ...gps, address: "Localização atual", cep: "", number: "" }
+        : null;
     if (routeStartMode === "other" && !origin) return notify("Localize e confirme o CEP do ponto de partida.");
+    if (routeStartMode === "gps" && !origin) return notify("Ative o GPS e permita o acesso à sua localização.");
     if (routeStartMode === "saved" && !start) return notify("Cadastre um local de partida ou escolha outro CEP.");
     setRouteGenerating(true);
     try {
@@ -588,6 +627,7 @@ function App() {
         })
       });
       setRoute(data.route);
+      preferredDelivery.current = { routeId: null, deliveryId: null };
       setDeliveries((current) => mergeRouteDeliveries(current, data.deliveries, data.route.id));
       setGeometry(data.geometry);
       setRouteOrigin(origin || start);
@@ -611,12 +651,13 @@ function App() {
         method: "POST",
         body: JSON.stringify({ status, reason })
       });
+      clearPreferredDelivery(route.id, next.id);
       setDeliveries((current) => current.map((d) => d.id === next.id
         ? { ...d, status, completed_at: status === "completed" ? new Date().toISOString() : null }
         : d));
       const recalc = await api(`/api/routes/${route.id}/recalculate`, {
         method: "POST",
-        body: JSON.stringify(gps || { latitude: next.latitude, longitude: next.longitude })
+        body: JSON.stringify(routeRecalculationBody(gps || { latitude: next.latitude, longitude: next.longitude }, route.id))
       });
       setDeliveries((current) => mergeRouteDeliveries(current, recalc.deliveries, route.id));
       setGeometry(recalc.geometry);
@@ -664,7 +705,10 @@ function App() {
     }
     setRecalculating(true);
     try {
-      const data = await api(`/api/routes/${route.id}/recalculate`, { method: "POST", body: JSON.stringify(origin) });
+      const data = await api(`/api/routes/${route.id}/recalculate`, {
+        method: "POST",
+        body: JSON.stringify(routeRecalculationBody(origin, route.id))
+      });
       setRoute(data.route);
       setDeliveries((current) => mergeRouteDeliveries(current, data.deliveries, route.id));
       setGeometry(data.geometry);
@@ -741,7 +785,7 @@ function App() {
           setGpsUpdatedAt(new Date());
           const updated = await api(`/api/routes/${routeId}/recalculate`, {
             method: "POST",
-            body: JSON.stringify(current)
+            body: JSON.stringify(routeRecalculationBody(current, routeId))
           });
           if (navigationSession.current !== sessionId) return;
           setRoute(updated.route);
@@ -784,7 +828,10 @@ function App() {
         lastGpsRecalculation.current = { ...current, timestamp: Date.now() };
         recalculationInProgress.current = true;
         try {
-          const data = await api(`/api/routes/${route.id}/recalculate`, { method: "POST", body: JSON.stringify(current) });
+          const data = await api(`/api/routes/${route.id}/recalculate`, {
+            method: "POST",
+            body: JSON.stringify(routeRecalculationBody(current, route.id))
+          });
           setRoute(data.route);
           setDeliveries((current) => mergeRouteDeliveries(current, data.deliveries, route.id));
           setGeometry(data.geometry);
@@ -879,6 +926,12 @@ function App() {
                     <input type="radio" name="route-start-mode" checked={routeStartMode === "saved"} disabled={!start} onChange={() => { setRouteStartMode("saved"); setRouteStartPreview(null); }} />
                     <span><strong>Usar meu ponto de partida cadastrado</strong><small>{start ? `${start.address} · a primeira entrega será escolhida pelo menor tempo de viagem a partir daqui.` : "Cadastre um ponto de partida primeiro."}</small></span>
                   </label>
+                  {gps && (
+                    <label>
+                      <input type="radio" name="route-start-mode" checked={routeStartMode === "gps"} onChange={() => { setRouteStartMode("gps"); setRouteStartPreview(null); }} />
+                      <span><strong>Usar minha localização atual</strong><small>A primeira entrega será escolhida pelo menor tempo de viagem a partir da posição GPS autorizada.</small></span>
+                    </label>
+                  )}
                   <label>
                     <input type="radio" name="route-start-mode" checked={routeStartMode === "other"} onChange={() => { setRouteStartMode("other"); setRouteStartPreview(null); }} />
                     <span><strong>Usar outro CEP como ponto de partida</strong><small>Informe o CEP e o número; a primeira entrega será calculada a partir desse local.</small></span>

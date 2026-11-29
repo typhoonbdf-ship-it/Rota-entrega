@@ -286,9 +286,13 @@ async function optimizeRoute(points, preferredFirstStop = null) {
     preferredFirstStop !== null
     && (!Number.isInteger(preferredFirstStop) || preferredFirstStop < 1 || preferredFirstStop >= points.length)
   ) throw fail("A entrega escolhida não pertence às paradas pendentes desta rota.");
-  const order = preferredFirstStop === null ? [0] : [0, preferredFirstStop];
   const remaining = new Set(Array.from({ length: points.length - 1 }, (_, index) => index + 1));
-  if (preferredFirstStop !== null) remaining.delete(preferredFirstStop);
+  const nearestFirstStop = preferredFirstStop ?? [...remaining]
+    .filter((index) => Number.isFinite(durations[0][index]))
+    .sort((first, second) => durations[0][first] - durations[0][second])[0];
+  if (nearestFirstStop === undefined) throw fail("Não foi possível encontrar uma entrega alcançável a partir da origem.", 502);
+  const order = [0, nearestFirstStop];
+  remaining.delete(nearestFirstStop);
   while (remaining.size) {
     const current = order[order.length - 1];
     const candidates = [...remaining].filter((index) => Number.isFinite(durations[current][index]));

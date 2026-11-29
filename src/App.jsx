@@ -1055,6 +1055,12 @@ function App() {
 
         {activePage === "historico" && <HistoryPanel onExport={exportReport} />}
       </main>
+      <RouteChoiceDialog
+        delivery={deliveryRouteChoice}
+        busy={changingRouteTarget}
+        onCancel={() => setDeliveryRouteChoice(null)}
+        onConfirm={confirmDeliveryRouteChoice}
+      />
       {toast && <div className="toast">{toast}</div>}
     </div>
   );

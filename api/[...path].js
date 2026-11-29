@@ -606,27 +606,55 @@ async function runApi(req, res, database) {
   }
 
   if (pathname === "/api/routes/generate" && method === "POST") {
-    let startQuery = database.from("starts").select("*").eq("user_id", user.id);
-    if (body.startId) startQuery = startQuery.eq("id", body.startId);
-    const { data: start, error: startError } = await startQuery.order("id", { ascending: false }).limit(1).maybeSingle();
-    if (startError) throw fail("Não foi possível carregar o local de partida.", 500);
-    if (!start) return send(res, 400, { error: "Configure o local de partida." });
     const { data: deliveries, error: deliveriesError } = await database.from("deliveries").select("*")
       .eq("user_id", user.id).eq("status", "pending").order("position").order("id");
     if (deliveriesError) throw fail("Não foi possível carregar as entregas pendentes.", 500);
     if (!deliveries.length) return send(res, 400, { error: "Adicione pelo menos uma entrega." });
+    let start;
+    if (body.origin) {
+      if (
+        !body.origin.address?.trim()
+        || !Number.isFinite(Number(body.origin.latitude))
+        || !Number.isFinite(Number(body.origin.longitude))
+      ) return send(res, 400, { error: "Localize e confirme o CEP de partida alternativo." });
+      start = {
+        id: null,
+        address: body.origin.address.trim(),
+        cep: body.origin.cep || null,
+        number: body.origin.number || null,
+        latitude: Number(body.origin.latitude),
+        longitude: Number(body.origin.longitude)
+      };
+    } else {
+      let startQuery = database.from("starts").select("*").eq("user_id", user.id);
+      if (body.startId) startQuery = startQuery.eq("id", body.startId);
+      const { data, error: startError } = await startQuery.order("id", { ascending: false }).limit(1).maybeSingle();
+      if (startError) throw fail("Não foi possível carregar o local de partida.", 500);
+      if (!data) return send(res, 400, { error: "Configure o local de partida." });
+      start = data;
+    }
     const result = await optimizeRoute([
       { latitude: start.latitude, longitude: start.longitude },
       ...deliveries.map((delivery) => ({ latitude: delivery.latitude, longitude: delivery.longitude }))
     ]);
+    const storedGeometry = {
+      ...result.geometry,
+      origin: {
+        address: start.address,
+        cep: start.cep,
+        number: start.number,
+        latitude: start.latitude,
+        longitude: start.longitude
+      }
+    };
     const { data: route, error: routeError } = await database.from("routes").insert({
       user_id: user.id,
       name: body.name || `Rota ${new Date().toLocaleDateString("pt-BR")}`,
       status: "planned",
-      start_id: start.id,
+      start_id: start.id || null,
       distance_meters: result.distance,
       duration_seconds: result.duration,
-      geometry: result.geometry
+      geometry: storedGeometry
     }).select("*").single();
     if (routeError) throw fail("Não foi possível salvar a rota.", 500);
     for (let position = 1; position < result.order.length; position++) {
@@ -644,7 +672,12 @@ async function runApi(req, res, database) {
     const { data: ordered, error: orderedError } = await database.from("deliveries").select("*")
       .eq("route_id", route.id).eq("user_id", user.id).order("position");
     if (orderedError) throw fail("A rota foi criada, mas não pôde ser carregada.", 500);
-    return send(res, 200, { route, deliveries: ordered, geometry: result.geometry, guidance: result.guidance });
+    return send(res, 200, {
+      route,
+      deliveries: ordered,
+      geometry: result.guidance?.geometry || result.geometry,
+      guidance: result.guidance
+    });
   }
 
   const completeMatch = pathname.match(/^\/api\/routes\/(\d+)\/complete\/(\d+)$/);
@@ -693,9 +726,12 @@ async function runApi(req, res, database) {
       .eq("id", recalculateMatch[1]).eq("user_id", user.id).maybeSingle();
     if (routeError) throw fail("Não foi possível carregar a rota.", 500);
     if (!route) return send(res, 404, { error: "Rota não encontrada." });
+    const storedGeometry = typeof route.geometry === "string" ? JSON.parse(route.geometry) : route.geometry;
     const origin = Number.isFinite(Number(body.latitude)) && Number.isFinite(Number(body.longitude))
       ? { latitude: Number(body.latitude), longitude: Number(body.longitude) }
-      : await database.from("starts").select("latitude,longitude").eq("id", route.start_id).eq("user_id", user.id).single()
+      : storedGeometry?.origin && Number.isFinite(Number(storedGeometry.origin.latitude))
+        ? { latitude: Number(storedGeometry.origin.latitude), longitude: Number(storedGeometry.origin.longitude) }
+        : await database.from("starts").select("latitude,longitude").eq("id", route.start_id).eq("user_id", user.id).single()
         .then(({ data, error }) => {
           if (error || !data) throw fail("Não foi possível encontrar a origem desta rota.", 500);
           return data;
@@ -706,6 +742,14 @@ async function runApi(req, res, database) {
     if (pendingError) throw fail("Não foi possível carregar as entregas restantes.", 500);
     if (!pending.length) return send(res, 200, { route, deliveries: [], geometry: null, distance: 0, duration: 0 });
     const result = await optimizeRoute([origin, ...pending.map((delivery) => ({ latitude: delivery.latitude, longitude: delivery.longitude }))]);
+    const updatedGeometry = {
+      ...result.geometry,
+      origin: {
+        ...(storedGeometry?.origin || {}),
+        latitude: origin.latitude,
+        longitude: origin.longitude
+      }
+    };
     for (let position = 1; position < result.order.length; position++) {
       const delivery = pending[result.order[position] - 1];
       const { error } = await database.from("deliveries").update({ position }).eq("id", delivery.id).eq("user_id", user.id);
@@ -714,7 +758,7 @@ async function runApi(req, res, database) {
     const { data: updatedRoute, error: updateError } = await database.from("routes").update({
       distance_meters: result.distance,
       duration_seconds: result.duration,
-      geometry: result.geometry,
+      geometry: updatedGeometry,
       updated_at: new Date().toISOString()
     }).eq("id", route.id).eq("user_id", user.id).select("*").single();
     if (updateError) throw fail("Não foi possível salvar a nova rota.", 500);
@@ -724,7 +768,7 @@ async function runApi(req, res, database) {
     return send(res, 200, {
       route: updatedRoute,
       deliveries: ordered,
-      geometry: result.geometry,
+      geometry: result.guidance?.geometry || result.geometry,
       guidance: result.guidance,
       distance: result.distance,
       duration: result.duration

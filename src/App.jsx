@@ -48,6 +48,26 @@ function FollowGps({ position }) {
   return null;
 }
 
+function geometryToNextStop(value, delivery) {
+  const parsed = typeof value === "string" ? JSON.parse(value) : value;
+  const coordinates = parsed?.coordinates;
+  if (!Array.isArray(coordinates) || coordinates.length < 2 || !delivery) return parsed;
+  const target = [Number(delivery.longitude), Number(delivery.latitude)];
+  let closestIndex = 0;
+  let closestDistance = Number.POSITIVE_INFINITY;
+  coordinates.forEach(([longitude, latitude], index) => {
+    const distance = (longitude - target[0]) ** 2 + (latitude - target[1]) ** 2;
+    if (distance < closestDistance) {
+      closestDistance = distance;
+      closestIndex = index;
+    }
+  });
+  const clipped = coordinates.slice(0, closestIndex + 1);
+  const last = clipped[clipped.length - 1];
+  if (last[0] !== target[0] || last[1] !== target[1]) clipped.push(target);
+  return { ...parsed, coordinates: clipped };
+}
+
 function carIcon(heading = 0) {
   return L.divIcon({
     className: "vehicle-marker-wrap",
@@ -189,6 +209,7 @@ function App() {
   const [activePage, setActivePage] = useState("rota");
   const [deliveries, setDeliveries] = useState([]);
   const [start, setStart] = useState(null);
+  const [routeOrigin, setRouteOrigin] = useState(null);
   const [route, setRoute] = useState(null);
   const [geometry, setGeometry] = useState(null);
   const [toast, setToast] = useState("");
@@ -204,6 +225,12 @@ function App() {
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   const [deliveryResults, setDeliveryResults] = useState([]);
   const [deliveryPreview, setDeliveryPreview] = useState(null);
+  const [routeSetupOpen, setRouteSetupOpen] = useState(false);
+  const [routeStartMode, setRouteStartMode] = useState("saved");
+  const [routeStartForm, setRouteStartForm] = useState({ cep: "", number: "" });
+  const [routeStartResults, setRouteStartResults] = useState([]);
+  const [routeStartPreview, setRouteStartPreview] = useState(null);
+  const [routeGenerating, setRouteGenerating] = useState(false);
   const [navigationActive, setNavigationActive] = useState(false);
   const [navigationStarting, setNavigationStarting] = useState(false);
   const [guidance, setGuidance] = useState(null);
@@ -229,12 +256,19 @@ function App() {
     Promise.all([api("/api/deliveries"), api("/api/start"), api("/api/routes")]).then(([d, s, routes]) => {
       setDeliveries(d);
       setStart(s);
+      setRouteOrigin(s);
       if (s) setStartForm({ cep: s.cep || "", number: s.number || "" });
       const currentRoute = routes.find((item) => item.status === "active")
         || routes.find((item) => item.status === "planned" && d.some((delivery) => delivery.route_id === item.id && delivery.status === "pending"));
       if (currentRoute) {
         setRoute(currentRoute);
-        setGeometry(typeof currentRoute.geometry === "string" ? JSON.parse(currentRoute.geometry) : currentRoute.geometry);
+        const pendingForRoute = d
+          .filter((delivery) => delivery.route_id === currentRoute.id && delivery.status === "pending")
+          .sort((first, second) => (first.position || 999) - (second.position || 999));
+        const storedGeometry = typeof currentRoute.geometry === "string" ? JSON.parse(currentRoute.geometry) : currentRoute.geometry;
+        const savedOrigin = storedGeometry?.origin;
+        setRouteOrigin(savedOrigin || s);
+        setGeometry(geometryToNextStop(storedGeometry, pendingForRoute[0]));
       }
     }).catch((err) => notify(err.message));
   }, [user]);
@@ -386,20 +420,54 @@ function App() {
     }
   };
 
-  const generateRoute = async () => {
-    if (!start) return notify("Configure o local de partida.");
+  const generateRoute = () => {
     if (!deliveries.some((d) => d.status === "pending")) return notify("Cadastre ao menos uma entrega pendente.");
+    setRouteStartMode(start ? "saved" : "other");
+    setRouteStartForm({ cep: "", number: "" });
+    setRouteStartResults([]);
+    setRouteStartPreview(null);
+    setRouteSetupOpen(true);
+  };
+
+  const locateRouteStart = async () => {
     try {
-      const data = await api("/api/routes/generate", { method: "POST", body: JSON.stringify({ name: `Rota ${new Date().toLocaleDateString("pt-BR")}`, startId: start.id }) });
+      const data = await api("/api/geocode", { method: "POST", body: JSON.stringify(routeStartForm) });
+      if (!data.results.length) throw new Error("Não localizei o CEP. Confira o CEP e o número.");
+      setRouteStartResults(data.results);
+      setRouteStartPreview(data.results.length === 1 || data.results[0]?.accuracy === "approximate" ? data.results[0] : null);
+    } catch (error) {
+      notify(error.message);
+    }
+  };
+
+  const createRoute = async () => {
+    const origin = routeStartMode === "other" ? routeStartPreview : null;
+    if (routeStartMode === "other" && !origin) return notify("Localize e confirme o CEP do ponto de partida.");
+    if (routeStartMode === "saved" && !start) return notify("Cadastre um local de partida ou escolha outro CEP.");
+    setRouteGenerating(true);
+    try {
+      const data = await api("/api/routes/generate", {
+        method: "POST",
+        body: JSON.stringify({
+          name: `Rota ${new Date().toLocaleDateString("pt-BR")}`,
+          ...(origin
+            ? { origin: { ...origin, ...routeStartForm } }
+            : { startId: start.id })
+        })
+      });
       setRoute(data.route);
       setDeliveries(data.deliveries);
       setGeometry(data.geometry);
+      setRouteOrigin(origin || start);
       setGuidance(data.guidance || null);
       await api(`/api/routes/${data.route.id}/status`, { method: "POST", body: JSON.stringify({ status: "active" }) });
+      setRouteSetupOpen(false);
       notify("Rota otimizada pela malha viária.");
       setActivePage("rota");
     } catch (err) {
       notify(err.message);
+    } finally {
+      setRouteGenerating(false);
     }
   };
 
@@ -453,7 +521,7 @@ function App() {
     }
   };
 
-  const refreshRoute = async (origin = gps || start, showSuccess = false) => {
+  const refreshRoute = async (origin = gps || routeOrigin || start, showSuccess = false) => {
     if (!route?.id) {
       notify("Gere uma rota antes de reavaliar o caminho.");
       return null;
@@ -617,10 +685,16 @@ function App() {
   const routeDistance = route?.distance_meters ? route.distance_meters / 1000 : 0;
   const routeDuration = route?.duration_seconds ? Math.ceil(route.duration_seconds / 60) : 0;
   const mapPoints = [
-    start ? { latitude: start.latitude, longitude: start.longitude } : null,
+    routeOrigin || start ? { latitude: (routeOrigin || start).latitude, longitude: (routeOrigin || start).longitude } : null,
     ...deliveries.filter((d) => d.latitude && d.longitude).map((d) => ({ latitude: d.latitude, longitude: d.longitude }))
   ].filter(Boolean);
   const polyline = geometry?.coordinates?.map(([lng, lat]) => [lat, lng]) || [];
+  const routeMapPoints = route && next
+    ? [
+      gps && navigationActive ? gps : (routeOrigin || start),
+      { latitude: next.latitude, longitude: next.longitude }
+    ].filter(Boolean)
+    : mapPoints;
   const mapOrigin = gps || mapPoints[0];
 
   if (loading) return <div className="loading">Carregando Rota Inteligente…</div>;
@@ -652,6 +726,44 @@ function App() {
               </div>
             </header>
 
+            {routeSetupOpen && (
+              <section className="start-card route-setup">
+                <div className="section-title">
+                  <div><p>Planejamento</p><h2>De onde deseja começar esta rota?</h2></div>
+                  <button className="icon-button" onClick={() => setRouteSetupOpen(false)}>×</button>
+                </div>
+                <div className="route-start-options">
+                  <label className={!start ? "disabled-option" : ""}>
+                    <input type="radio" name="route-start-mode" checked={routeStartMode === "saved"} disabled={!start} onChange={() => { setRouteStartMode("saved"); setRouteStartPreview(null); }} />
+                    <span><strong>Usar meu ponto de partida cadastrado</strong><small>{start ? `${start.address} · a primeira entrega será escolhida pelo menor tempo de viagem a partir daqui.` : "Cadastre um ponto de partida primeiro."}</small></span>
+                  </label>
+                  <label>
+                    <input type="radio" name="route-start-mode" checked={routeStartMode === "other"} onChange={() => { setRouteStartMode("other"); setRouteStartPreview(null); }} />
+                    <span><strong>Usar outro CEP como ponto de partida</strong><small>Informe o CEP e o número; a primeira entrega será calculada a partir desse local.</small></span>
+                  </label>
+                </div>
+                {routeStartMode === "other" && (
+                  <>
+                    <div className="route-start-fields">
+                      <label>CEP<input value={routeStartForm.cep} onChange={(event) => { setRouteStartForm({ ...routeStartForm, cep: event.target.value.replace(/\D/g, "").slice(0, 8) }); setRouteStartPreview(null); setRouteStartResults([]); }} placeholder="00000-000" inputMode="numeric" /></label>
+                      <label>Número<input value={routeStartForm.number} onChange={(event) => { setRouteStartForm({ ...routeStartForm, number: event.target.value }); setRouteStartPreview(null); setRouteStartResults([]); }} placeholder="123" inputMode="numeric" /></label>
+                      <button className="secondary" onClick={locateRouteStart}>⌖ LOCALIZAR CEP</button>
+                    </div>
+                    {routeStartResults.length > 1 && routeStartResults[0]?.accuracy !== "approximate" && (
+                      <CandidateList results={routeStartResults} onSelect={setRouteStartPreview} />
+                    )}
+                    {routeStartPreview && <AddressPreview result={routeStartPreview} />}
+                  </>
+                )}
+                <div className="preview-actions">
+                  <button className="primary" onClick={createRoute} disabled={routeGenerating || (routeStartMode === "other" && !routeStartPreview)}>
+                    {routeGenerating ? "CALCULANDO ROTA..." : "⚡ CALCULAR PRIMEIRA ROTA"}
+                  </button>
+                  <button className="secondary" onClick={() => setRouteSetupOpen(false)}>Cancelar</button>
+                </div>
+              </section>
+            )}
+
             <section className="stats">
               <Stat label="Total" value={deliveries.length} icon="▦" />
               <Stat label="Concluídas" value={completed.length} icon="✓" tone="green" />
@@ -666,7 +778,7 @@ function App() {
                 {mapOrigin ? (
                   <MapContainer center={[mapOrigin.latitude, mapOrigin.longitude]} zoom={14} scrollWheelZoom={true}>
                     <TileLayer attribution="&copy; OpenStreetMap" url={import.meta.env.VITE_OSM_TILE_URL || "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"} />
-                    {start && <Marker position={[start.latitude, start.longitude]} icon={icon("#2563eb", "P")}><Popup>Ponto de partida</Popup></Marker>}
+                    {(routeOrigin || start) && !(navigationActive && gps) && <Marker position={[(routeOrigin || start).latitude, (routeOrigin || start).longitude]} icon={icon("#2563eb", "P")}><Popup>Ponto de partida desta rota</Popup></Marker>}
                     {gps && (watching || navigationActive) && <VehicleMarker position={gps} />}
                     {gps && (watching || navigationActive) && <FollowGps position={gps} />}
                     {orderedDeliveries.map((d, i) => d.latitude && d.longitude ? (
@@ -675,7 +787,7 @@ function App() {
                       </Marker>
                     ) : null)}
                     {polyline.length > 1 && <Polyline positions={polyline} pathOptions={{ color: "#2563eb", weight: 5, opacity: 0.85 }} />}
-                    <FitMap points={mapPoints} />
+                    <FitMap points={routeMapPoints} />
                   </MapContainer>
                 ) : <div className="map-empty"><span>⌖</span><strong>Seu mapa aparece aqui</strong><small>Informe o CEP e o número do ponto de partida ou de uma entrega.</small></div>}
                 {polyline.length > 1 && <div className="map-disclaimer">Tempo estimado pelas vias; sem dados de trânsito ou obras ao vivo.</div>}
@@ -708,7 +820,7 @@ function App() {
                       <button className="navigate" onClick={navigate} disabled={recalculating || navigationActive || navigationStarting}>
                         {navigationActive ? "✓ NAVEGAÇÃO ATIVA NO MAPA" : navigationStarting ? "AGUARDANDO AUTORIZAÇÃO DO GPS..." : "↗ INICIAR NAVEGAÇÃO ATÉ O DESTINO"}
                       </button>
-                      <button className="secondary" onClick={() => refreshRoute(gps || start, true)} disabled={recalculating}>
+                      <button className="secondary" onClick={() => refreshRoute(gps || routeOrigin || start, true)} disabled={recalculating}>
                         {recalculating ? "REAVALIANDO..." : "⟳ REAVALIAR ROTA"}
                       </button>
                       {navigationActive && <button className="secondary" onClick={stopNavigation}>■ FINALIZAR NAVEGAÇÃO</button>}

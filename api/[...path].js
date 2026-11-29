@@ -279,9 +279,8 @@ async function optimizeRoute(points) {
   if (points.length > 100) throw fail("O serviço gratuito aceita até 99 entregas por cálculo. Divida esta lista em rotas menores.");
   const coordinates = points.map((point) => `${point.longitude},${point.latitude}`).join(";");
   const table = await externalJson(`https://router.project-osrm.org/table/v1/driving/${coordinates}?annotations=distance,duration`);
-  if (table.code !== "Ok" || !table.distances || !table.durations) throw fail("Não foi possível calcular distâncias pela malha viária.", 502);
+  if (table.code !== "Ok" || !table.durations) throw fail("Não foi possível calcular tempos pela malha viária.", 502);
 
-  const distances = table.distances;
   const durations = table.durations;
   const order = [0];
   const remaining = new Set(Array.from({ length: points.length - 1 }, (_, index) => index + 1));
@@ -294,29 +293,80 @@ async function optimizeRoute(points) {
     remaining.delete(next);
   }
 
-  const totalDistance = (sequence) => sequence.slice(1).reduce((sum, index, position) => {
-    const distance = distances[sequence[position]][index];
-    return Number.isFinite(distance) ? sum + distance : Number.POSITIVE_INFINITY;
-  }, 0);
-  for (let pass = 0; pass < 3; pass++) {
-    let improved = false;
-    for (let first = 1; first < order.length - 1; first++) {
-      for (let last = first + 1; last < order.length; last++) {
-        const candidate = [...order.slice(0, first), ...order.slice(first, last + 1).reverse(), ...order.slice(last + 1)];
-        if (totalDistance(candidate) + 1 < totalDistance(order)) {
-          order.splice(0, order.length, ...candidate);
-          improved = true;
-        }
-      }
-    }
-    if (!improved) break;
-  }
-
   const orderedPoints = order.map((index) => points[index]);
   const routeCoordinates = orderedPoints.map((point) => `${point.longitude},${point.latitude}`).join(";");
   const routeData = await externalJson(`https://router.project-osrm.org/route/v1/driving/${routeCoordinates}?overview=full&geometries=geojson&steps=true`);
   if (routeData.code !== "Ok" || !routeData.routes?.[0]) throw fail("Não foi possível obter o trajeto pelas ruas.", 502);
-  return { order, ...routeData.routes[0] };
+  const route = routeData.routes[0];
+  return { order, ...route, guidance: buildGuidance(route) };
+}
+
+function buildGuidance(route) {
+  const firstLeg = route.legs?.[0];
+  const steps = firstLeg?.steps || [];
+  const nextManeuverIndex = steps.findIndex((item) => !["depart", "arrive"].includes(item.maneuver?.type));
+  const step = nextManeuverIndex >= 0
+    ? steps[nextManeuverIndex]
+    : steps.find((item) => item.maneuver?.type === "depart") || steps[0];
+  if (!step) return null;
+  const distanceToStep = nextManeuverIndex >= 0
+    ? steps.slice(0, nextManeuverIndex).reduce((total, item) => total + (item.distance || 0), 0)
+    : firstLeg?.distance || 0;
+  const durationToStep = nextManeuverIndex >= 0
+    ? steps.slice(0, nextManeuverIndex).reduce((total, item) => total + (item.duration || 0), 0)
+    : firstLeg?.duration || 0;
+
+  const maneuver = step.maneuver || {};
+  const actionLabels = {
+    depart: "Inicie o trajeto",
+    turn: "Vire",
+    "new name": "Siga",
+    continue: "Continue",
+    merge: "Entre",
+    "on ramp": "Acesse a entrada",
+    "off ramp": "Saia pela",
+    fork: "Mantenha-se",
+    "end of road": "No fim da via, vire",
+    roundabout: "Na rotatória, siga pela saída",
+    rotary: "Na rotatória, siga pela saída",
+    arrive: "Você chegou ao destino"
+  };
+  const directions = {
+    left: "à esquerda",
+    right: "à direita",
+    slight_left: "levemente à esquerda",
+    slight_right: "levemente à direita",
+    sharp_left: "acentuadamente à esquerda",
+    sharp_right: "acentuadamente à direita",
+    straight: "em frente",
+    uturn: "faça o retorno"
+  };
+  const action = actionLabels[maneuver.type] || "Continue";
+  const modifier = directions[maneuver.modifier];
+  const name = step.name ? ` na ${step.name}` : "";
+  const instruction = nextManeuverIndex < 0
+    ? (step.name ? `Siga pela ${step.name}` : "Siga o percurso destacado")
+    : `${action}${modifier ? ` ${modifier}` : ""}${name}`;
+  const legCoordinates = steps.flatMap((legStep) => legStep.geometry?.coordinates || []);
+  const uniqueLegCoordinates = legCoordinates.filter((coordinate, index) => (
+    index === 0
+    || coordinate[0] !== legCoordinates[index - 1][0]
+    || coordinate[1] !== legCoordinates[index - 1][1]
+  ));
+  return {
+    instruction,
+    street: step.name || "",
+    hasUpcomingManeuver: nextManeuverIndex >= 0,
+    maneuver: maneuver.type || "continue",
+    modifier: maneuver.modifier || "",
+    stepDistanceMeters: Math.round(distanceToStep),
+    stepDurationSeconds: Math.round(durationToStep),
+    distanceMeters: Math.round(firstLeg?.distance || 0),
+    durationSeconds: Math.round(firstLeg?.duration || 0),
+    geometry: uniqueLegCoordinates.length > 1
+      ? { type: "LineString", coordinates: uniqueLegCoordinates }
+      : null
+  };
 }
 
 async function runApi(req, res, database) {
@@ -464,7 +514,7 @@ async function runApi(req, res, database) {
     if (startError) throw fail("Não foi possível carregar o local de partida.", 500);
     if (!start) return send(res, 400, { error: "Configure o local de partida." });
     const { data: deliveries, error: deliveriesError } = await database.from("deliveries").select("*")
-      .eq("user_id", user.id).eq("status", "pending").order("priority", { ascending: false }).order("position").order("id");
+      .eq("user_id", user.id).eq("status", "pending").order("position").order("id");
     if (deliveriesError) throw fail("Não foi possível carregar as entregas pendentes.", 500);
     if (!deliveries.length) return send(res, 400, { error: "Adicione pelo menos uma entrega." });
     const result = await optimizeRoute([
@@ -496,7 +546,7 @@ async function runApi(req, res, database) {
     const { data: ordered, error: orderedError } = await database.from("deliveries").select("*")
       .eq("route_id", route.id).eq("user_id", user.id).order("position");
     if (orderedError) throw fail("A rota foi criada, mas não pôde ser carregada.", 500);
-    return send(res, 200, { route, deliveries: ordered, geometry: result.geometry });
+    return send(res, 200, { route, deliveries: ordered, geometry: result.geometry, guidance: result.guidance });
   }
 
   const completeMatch = pathname.match(/^\/api\/routes\/(\d+)\/complete\/(\d+)$/);
@@ -554,7 +604,7 @@ async function runApi(req, res, database) {
         });
     const { data: pending, error: pendingError } = await database.from("deliveries").select("*")
       .eq("route_id", route.id).eq("user_id", user.id).eq("status", "pending")
-      .order("priority", { ascending: false }).order("position");
+      .order("position");
     if (pendingError) throw fail("Não foi possível carregar as entregas restantes.", 500);
     if (!pending.length) return send(res, 200, { route, deliveries: [], geometry: null, distance: 0, duration: 0 });
     const result = await optimizeRoute([origin, ...pending.map((delivery) => ({ latitude: delivery.latitude, longitude: delivery.longitude }))]);
@@ -577,6 +627,7 @@ async function runApi(req, res, database) {
       route: updatedRoute,
       deliveries: ordered,
       geometry: result.geometry,
+      guidance: result.guidance,
       distance: result.distance,
       duration: result.duration
     });

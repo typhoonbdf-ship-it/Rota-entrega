@@ -51,7 +51,7 @@ function FollowGps({ position }) {
 function carIcon(heading = 0) {
   return L.divIcon({
     className: "vehicle-marker-wrap",
-    html: `<div class="vehicle-marker" style="transform:rotate(${heading}deg)">🚗</div>`,
+    html: `<div class="vehicle-marker" style="transform:rotate(${heading}deg)">🚐</div>`,
     iconSize: [42, 42],
     iconAnchor: [21, 21]
   });
@@ -90,6 +90,49 @@ function VehicleMarker({ position }) {
     <Marker position={[displayPosition.latitude, displayPosition.longitude]} icon={carIcon(heading)}>
       <Popup>Sua posição GPS (rastreamento autorizado)</Popup>
     </Marker>
+  );
+}
+
+function MiniNavigationMap({ position, destination, geometry }) {
+  const line = geometry?.coordinates?.map(([longitude, latitude]) => [latitude, longitude]) || [];
+  return (
+    <div className="navigation-mini-map">
+      <MapContainer center={[position.latitude, position.longitude]} zoom={15} scrollWheelZoom={false} dragging={false} zoomControl={false}>
+        <TileLayer attribution="&copy; OpenStreetMap" url={import.meta.env.VITE_OSM_TILE_URL || "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"} />
+        <FollowGps position={position} />
+        {line.length > 1 && <Polyline positions={line} pathOptions={{ color: "#2563eb", weight: 5, opacity: 0.9 }} />}
+        <VehicleMarker position={position} />
+        <Marker position={[destination.latitude, destination.longitude]} icon={icon("#f97316", "D")}>
+          <Popup>Próxima entrega</Popup>
+        </Marker>
+      </MapContainer>
+    </div>
+  );
+}
+
+function AddressPreview({ result }) {
+  const approximate = result.accuracy === "approximate";
+  return (
+    <div className="address-preview">
+      <div className="address-preview-map">
+        <MapContainer
+          key={`${result.latitude},${result.longitude}`}
+          center={[result.latitude, result.longitude]}
+          zoom={16}
+          scrollWheelZoom={false}
+        >
+          <TileLayer attribution="&copy; OpenStreetMap" url={import.meta.env.VITE_OSM_TILE_URL || "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"} />
+          <Marker position={[result.latitude, result.longitude]} icon={icon(approximate ? "#f97316" : "#16a34a", "⌖")}>
+            <Popup>{result.address}</Popup>
+          </Marker>
+        </MapContainer>
+      </div>
+      <div className="address-preview-copy">
+        <strong>{approximate ? "Ponto aproximado da rua" : "Endereço localizado"}</strong>
+        <span>{result.address}</span>
+        {approximate && <small>O número não foi encontrado no mapa. Confira o ponto aproximado antes de salvar.</small>}
+      </div>
+    </div>
   );
 }
 
@@ -160,6 +203,17 @@ function App() {
   const [deliveryForm, setDeliveryForm] = useState(emptyDelivery);
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   const [deliveryResults, setDeliveryResults] = useState([]);
+  const [deliveryPreview, setDeliveryPreview] = useState(null);
+  const [navigationActive, setNavigationActive] = useState(false);
+  const [navigationStarting, setNavigationStarting] = useState(false);
+  const [guidance, setGuidance] = useState(null);
+  const [recalculating, setRecalculating] = useState(false);
+  const [gpsUpdatedAt, setGpsUpdatedAt] = useState(null);
+  const navigationPoll = useRef(null);
+  const navigationPollInProgress = useRef(false);
+  const navigationStartInProgress = useRef(false);
+  const navigationSession = useRef(0);
+  const arrivalNotifiedStop = useRef(null);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -187,6 +241,7 @@ function App() {
 
   useEffect(() => () => {
     if (watchId.current !== null && navigator.geolocation) navigator.geolocation.clearWatch(watchId.current);
+    if (navigationPoll.current !== null) window.clearInterval(navigationPoll.current);
   }, []);
 
   const notify = (message) => {
@@ -245,10 +300,7 @@ function App() {
 
   const locateDelivery = async () => {
     const results = await geocode(deliveryForm, "delivery");
-    if (results.length === 1 || results[0]?.accuracy === "approximate") {
-      await addDelivery(results[0]);
-      if (results[0]?.accuracy === "approximate") notify("Número não localizado no mapa. Marcamos automaticamente o ponto disponível mais próximo da rua.");
-    }
+    if (results.length === 1 || results[0]?.accuracy === "approximate") setDeliveryPreview(results[0]);
   };
 
   const addDelivery = async (result) => {
@@ -265,6 +317,7 @@ function App() {
       setDeliveries((current) => [...current, data]);
       setDeliveryForm(emptyDelivery);
       setDeliveryResults([]);
+      setDeliveryPreview(null);
       setDeliveryOpen(false);
       notify("Entrega cadastrada.");
     } catch (err) {
@@ -341,6 +394,7 @@ function App() {
       setRoute(data.route);
       setDeliveries(data.deliveries);
       setGeometry(data.geometry);
+      setGuidance(data.guidance || null);
       await api(`/api/routes/${data.route.id}/status`, { method: "POST", body: JSON.stringify({ status: "active" }) });
       notify("Rota otimizada pela malha viária.");
       setActivePage("rota");
@@ -357,19 +411,20 @@ function App() {
         method: "POST",
         body: JSON.stringify({ status, reason })
       });
-      if (status === "completed") {
-        setDeliveries((current) => current.map((d) => d.id === next.id ? { ...d, status: "completed", completed_at: new Date().toISOString() } : d));
-        const recalc = await api(`/api/routes/${route.id}/recalculate`, {
-          method: "POST",
-          body: JSON.stringify(gps || { latitude: next.latitude, longitude: next.longitude })
-        });
-        setDeliveries(recalc.deliveries);
-        setGeometry(recalc.geometry);
-        if (!recalc.deliveries.some((d) => d.status === "pending")) {
-          await api(`/api/routes/${route.id}/status`, { method: "POST", body: JSON.stringify({ status: "completed" }) });
-        }
-      } else {
-        setDeliveries((current) => current.map((d) => d.id === next.id ? { ...d, status } : d));
+      setDeliveries((current) => current.map((d) => d.id === next.id
+        ? { ...d, status, completed_at: status === "completed" ? new Date().toISOString() : null }
+        : d));
+      const recalc = await api(`/api/routes/${route.id}/recalculate`, {
+        method: "POST",
+        body: JSON.stringify(gps || { latitude: next.latitude, longitude: next.longitude })
+      });
+      setDeliveries(recalc.deliveries);
+      setGeometry(recalc.geometry);
+      setRoute(recalc.route);
+      setGuidance(recalc.guidance || null);
+      if (!recalc.deliveries.some((d) => d.status === "pending")) {
+        await api(`/api/routes/${route.id}/status`, { method: "POST", body: JSON.stringify({ status: "completed" }) });
+        stopNavigation();
       }
       notify(status === "completed" ? "Entrega concluída. Próxima parada atualizada." : "Entrega marcada como não realizada.");
     } catch (err) {
@@ -398,6 +453,117 @@ function App() {
     }
   };
 
+  const refreshRoute = async (origin = gps || start, showSuccess = false) => {
+    if (!route?.id) {
+      notify("Gere uma rota antes de reavaliar o caminho.");
+      return null;
+    }
+    if (!origin) {
+      notify("Configure o ponto de partida ou permita o acesso à localização.");
+      return null;
+    }
+    setRecalculating(true);
+    try {
+      const data = await api(`/api/routes/${route.id}/recalculate`, { method: "POST", body: JSON.stringify(origin) });
+      setRoute(data.route);
+      setDeliveries(data.deliveries);
+      setGeometry(data.geometry);
+      setGuidance(data.guidance || null);
+      if (showSuccess) notify("Rota reavaliada pela duração estimada nas vias.");
+      return data;
+    } catch (error) {
+      notify(`Não foi possível reavaliar a rota: ${error.message}`);
+      return null;
+    } finally {
+      setRecalculating(false);
+    }
+  };
+
+  const stopNavigation = () => {
+    navigationSession.current += 1;
+    if (navigationPoll.current !== null) window.clearInterval(navigationPoll.current);
+    navigationPoll.current = null;
+    navigationPollInProgress.current = false;
+    setNavigationActive(false);
+  };
+
+  const logout = () => {
+    stopNavigation();
+    if (watchId.current !== null && navigator.geolocation) navigator.geolocation.clearWatch(watchId.current);
+    watchId.current = null;
+    setWatching(false);
+    setGps(null);
+    localStorage.removeItem("rota_token");
+    setUser(null);
+  };
+
+  const getCurrentPosition = () => new Promise((resolve, reject) => {
+    if (!navigator.geolocation) {
+      reject(new Error("Este dispositivo não oferece geolocalização."));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(resolve, () => reject(new Error("Permita o acesso à localização para iniciar a navegação.")), {
+      enableHighAccuracy: true,
+      maximumAge: 0,
+      timeout: 20000
+    });
+  });
+
+  const navigate = async () => {
+    if (navigationActive || navigationStartInProgress.current) return;
+    if (!next || !route) return notify("Gere uma rota antes de iniciar a navegação.");
+    navigationStartInProgress.current = true;
+    setNavigationStarting(true);
+    const sessionId = ++navigationSession.current;
+    try {
+      const position = await getCurrentPosition();
+      if (navigationSession.current !== sessionId) return;
+      const origin = { latitude: position.coords.latitude, longitude: position.coords.longitude };
+      setGps(origin);
+      setGpsUpdatedAt(new Date());
+      const data = await refreshRoute(origin);
+      if (!data || navigationSession.current !== sessionId) return;
+      setNavigationActive(true);
+
+      const routeId = route.id;
+      navigationPoll.current = window.setInterval(async () => {
+        if (navigationPollInProgress.current || navigationSession.current !== sessionId) return;
+        navigationPollInProgress.current = true;
+        setRecalculating(true);
+        try {
+          const currentPosition = await getCurrentPosition();
+          if (navigationSession.current !== sessionId) return;
+          const current = {
+            latitude: currentPosition.coords.latitude,
+            longitude: currentPosition.coords.longitude
+          };
+          setGps(current);
+          setGpsUpdatedAt(new Date());
+          const updated = await api(`/api/routes/${routeId}/recalculate`, {
+            method: "POST",
+            body: JSON.stringify(current)
+          });
+          if (navigationSession.current !== sessionId) return;
+          setRoute(updated.route);
+          setDeliveries(updated.deliveries);
+          setGeometry(updated.geometry);
+          setGuidance(updated.guidance || null);
+        } catch (error) {
+          notify(`Não foi possível atualizar o GPS e a rota: ${error.message}`);
+        } finally {
+          setRecalculating(false);
+          navigationPollInProgress.current = false;
+        }
+      }, 30000);
+      notify("Navegação iniciada. A posição e a rota serão atualizadas a cada 30 segundos.");
+    } catch (error) {
+      notify(error.message);
+    } finally {
+      navigationStartInProgress.current = false;
+      setNavigationStarting(false);
+    }
+  };
+
   const toggleGps = () => {
     if (watching) {
       if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
@@ -414,13 +580,15 @@ function App() {
         ? L.latLng(previous.latitude, previous.longitude).distanceTo([current.latitude, current.longitude])
         : Number.POSITIVE_INFINITY;
       const elapsed = previous ? Date.now() - previous.timestamp : Number.POSITIVE_INFINITY;
-      if (route?.id && !recalculationInProgress.current && (distanceFromPrevious >= 200 || elapsed >= 60000)) {
+      if (!navigationActive && route?.id && !recalculationInProgress.current && (distanceFromPrevious >= 200 || elapsed >= 60000)) {
         lastGpsRecalculation.current = { ...current, timestamp: Date.now() };
         recalculationInProgress.current = true;
         try {
           const data = await api(`/api/routes/${route.id}/recalculate`, { method: "POST", body: JSON.stringify(current) });
+          setRoute(data.route);
           setDeliveries(data.deliveries);
           setGeometry(data.geometry);
+          setGuidance(data.guidance || null);
         } catch (error) {
           notify(`GPS atualizado; a rota não pôde ser recalculada: ${error.message}`);
         } finally {
@@ -436,6 +604,16 @@ function App() {
   const completed = deliveries.filter((d) => d.status === "completed");
   const next = orderedDeliveries.find((d) => d.status === "pending");
   const progress = deliveries.length ? Math.round((completed.length / deliveries.length) * 100) : 0;
+  useEffect(() => {
+    if (!navigationActive || !gps || !next) return;
+    if (arrivalNotifiedStop.current !== next.id) arrivalNotifiedStop.current = null;
+    const distance = L.latLng(gps.latitude, gps.longitude)
+      .distanceTo([next.latitude, next.longitude]);
+    if (distance <= 60 && arrivalNotifiedStop.current !== next.id) {
+      arrivalNotifiedStop.current = next.id;
+      notify(`Você chegou próximo ao destino de ${next.recipient}. Confirme a entrega quando concluir.`);
+    }
+  }, [gps?.latitude, gps?.longitude, next?.id, navigationActive]);
   const routeDistance = route?.distance_meters ? route.distance_meters / 1000 : 0;
   const routeDuration = route?.duration_seconds ? Math.ceil(route.duration_seconds / 60) : 0;
   const mapPoints = [
@@ -444,11 +622,6 @@ function App() {
   ].filter(Boolean);
   const polyline = geometry?.coordinates?.map(([lng, lat]) => [lat, lng]) || [];
   const mapOrigin = gps || mapPoints[0];
-
-  const navigate = () => {
-    if (!next) return;
-    window.open(`https://www.google.com/maps/dir/?api=1&destination=${next.latitude},${next.longitude}&travelmode=driving`, "_blank");
-  };
 
   if (loading) return <div className="loading">Carregando Rota Inteligente…</div>;
   if (!user) return <AuthScreen onAuth={setUser} />;
@@ -464,7 +637,7 @@ function App() {
         </nav>
         <div className="sidebar-bottom">
           <button onClick={() => setTheme(theme === "light" ? "dark" : "light")}>{theme === "light" ? "☾" : "☀"} Tema</button>
-          <button onClick={() => { localStorage.removeItem("rota_token"); setUser(null); }}>↪ Sair</button>
+          <button onClick={logout}>↪ Sair</button>
         </div>
       </aside>
 
@@ -494,8 +667,8 @@ function App() {
                   <MapContainer center={[mapOrigin.latitude, mapOrigin.longitude]} zoom={14} scrollWheelZoom={true}>
                     <TileLayer attribution="&copy; OpenStreetMap" url={import.meta.env.VITE_OSM_TILE_URL || "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"} />
                     {start && <Marker position={[start.latitude, start.longitude]} icon={icon("#2563eb", "P")}><Popup>Ponto de partida</Popup></Marker>}
-                    {gps && watching && <VehicleMarker position={gps} />}
-                    {gps && watching && <FollowGps position={gps} />}
+                    {gps && (watching || navigationActive) && <VehicleMarker position={gps} />}
+                    {gps && (watching || navigationActive) && <FollowGps position={gps} />}
                     {orderedDeliveries.map((d, i) => d.latitude && d.longitude ? (
                       <Marker key={d.id} position={[d.latitude, d.longitude]} icon={icon(d.status === "completed" ? "#16a34a" : d.id === next?.id ? "#f97316" : "#64748b", d.status === "completed" ? "✓" : String(i + 1))}>
                         <Popup><strong>{i + 1}. {d.recipient}</strong><br />{d.address}</Popup>
@@ -505,6 +678,7 @@ function App() {
                     <FitMap points={mapPoints} />
                   </MapContainer>
                 ) : <div className="map-empty"><span>⌖</span><strong>Seu mapa aparece aqui</strong><small>Informe o CEP e o número do ponto de partida ou de uma entrega.</small></div>}
+                {polyline.length > 1 && <div className="map-disclaimer">Tempo estimado pelas vias; sem dados de trânsito ou obras ao vivo.</div>}
               </div>
 
               <aside className="route-panel">
@@ -515,8 +689,29 @@ function App() {
                     <h2>{next.recipient}</h2>
                     <p className="address">⌖ {next.address || `${next.cep}, ${next.number}`}</p>
                     {next.notes && <p className="notes">“{next.notes}”</p>}
+                    {navigationActive && (
+                      <div className="guidance-card">
+                        {gps && (
+                          <>
+                            <span>VAN ATUALIZADA PELO GPS</span>
+                            <MiniNavigationMap position={gps} destination={next} geometry={guidance?.geometry || geometry} />
+                            <small>{gpsUpdatedAt ? `Última atualização ${gpsUpdatedAt.toLocaleTimeString("pt-BR")}` : "Aguardando GPS"}</small>
+                          </>
+                        )}
+                        <span>PRÓXIMA MANOBRA</span>
+                        <strong>{guidance?.instruction || "Siga o percurso destacado no mapa."}</strong>
+                        {guidance && <small>{guidance.stepDistanceMeters >= 1000 ? `${(guidance.stepDistanceMeters / 1000).toFixed(1)} km` : `${guidance.stepDistanceMeters} m`} até {guidance.hasUpcomingManeuver ? "a manobra" : "a entrega"}</small>}
+                        {guidance && <p>Até a entrega: {(guidance.distanceMeters / 1000).toFixed(1)} km · {Math.ceil(guidance.durationSeconds / 60)} min estimados</p>}
+                      </div>
+                    )}
                     <div className="stop-actions">
-                      <button className="navigate" onClick={navigate}>↗ NAVEGAR ATÉ O DESTINO</button>
+                      <button className="navigate" onClick={navigate} disabled={recalculating || navigationActive || navigationStarting}>
+                        {navigationActive ? "✓ NAVEGAÇÃO ATIVA NO MAPA" : navigationStarting ? "AGUARDANDO AUTORIZAÇÃO DO GPS..." : "↗ INICIAR NAVEGAÇÃO ATÉ O DESTINO"}
+                      </button>
+                      <button className="secondary" onClick={() => refreshRoute(gps || start, true)} disabled={recalculating}>
+                        {recalculating ? "REAVALIANDO..." : "⟳ REAVALIAR ROTA"}
+                      </button>
+                      {navigationActive && <button className="secondary" onClick={stopNavigation}>■ FINALIZAR NAVEGAÇÃO</button>}
                       <button className="complete" onClick={() => completeDelivery("completed")}>✓ ENTREGA CONCLUÍDA</button>
                       <div className="failure-actions">
                         <button onClick={() => completeDelivery("failed", "Destinatário ausente")}>Destinatário ausente</button>
@@ -553,13 +748,22 @@ function App() {
             <header className="page-header"><div><p className="eyebrow">Cadastros</p><h1>Entregas</h1></div><div className="top-actions"><label className="secondary file-button">↑ Importar CSV/Excel<input type="file" accept=".csv,.xlsx" onChange={importDeliveries} /></label><button className="primary" onClick={() => setDeliveryOpen(true)}>+ ADICIONAR ENTREGA</button></div></header>
             {deliveryOpen && (
               <div className="delivery-form-card">
-                <div className="section-title"><div><p>Novo cadastro</p><h2>Dados da entrega</h2></div><button className="icon-button" onClick={() => setDeliveryOpen(false)}>×</button></div>
+                <div className="section-title"><div><p>Novo cadastro</p><h2>Dados da entrega</h2></div><button className="icon-button" onClick={() => { setDeliveryOpen(false); setDeliveryPreview(null); setDeliveryResults([]); }}>×</button></div>
                 <div className="delivery-grid">
-                  <label>CEP<input value={deliveryForm.cep} onChange={(e) => setDeliveryForm({ ...deliveryForm, cep: e.target.value.replace(/\D/g, "").slice(0, 8) })} placeholder="00000-000" inputMode="numeric" /></label>
-                  <label>Número<input value={deliveryForm.number} onChange={(e) => setDeliveryForm({ ...deliveryForm, number: e.target.value })} placeholder="123" inputMode="numeric" /></label>
+                  <label>CEP<input value={deliveryForm.cep} onChange={(e) => { setDeliveryForm({ ...deliveryForm, cep: e.target.value.replace(/\D/g, "").slice(0, 8) }); setDeliveryPreview(null); setDeliveryResults([]); }} placeholder="00000-000" inputMode="numeric" /></label>
+                  <label>Número<input value={deliveryForm.number} onChange={(e) => { setDeliveryForm({ ...deliveryForm, number: e.target.value }); setDeliveryPreview(null); setDeliveryResults([]); }} placeholder="123" inputMode="numeric" /></label>
                 </div>
                 <button className="primary" onClick={locateDelivery}>⌖ LOCALIZAR ENDEREÇO</button>
-                {deliveryResults.length > 1 && deliveryResults[0]?.accuracy !== "approximate" && <CandidateList results={deliveryResults} onSelect={addDelivery} />}
+                {deliveryResults.length > 1 && deliveryResults[0]?.accuracy !== "approximate" && <CandidateList results={deliveryResults} onSelect={setDeliveryPreview} />}
+                {deliveryPreview && (
+                  <>
+                    <AddressPreview result={deliveryPreview} />
+                    <div className="preview-actions">
+                      <button className="primary" onClick={() => addDelivery(deliveryPreview)}>✓ CONFIRMAR E ADICIONAR ENTREGA</button>
+                      <button className="secondary" onClick={() => setDeliveryPreview(null)}>Alterar CEP ou número</button>
+                    </div>
+                  </>
+                )}
               </div>
             )}
             <div className="delivery-table">

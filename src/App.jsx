@@ -68,6 +68,15 @@ function geometryToNextStop(value, delivery) {
   return { ...parsed, coordinates: clipped };
 }
 
+function mergeRouteDeliveries(current, routeDeliveries, routeId) {
+  const updatedIds = new Set(routeDeliveries.map((delivery) => delivery.id));
+  const preserved = current.filter((delivery) => (
+    !updatedIds.has(delivery.id)
+    && (delivery.route_id !== routeId || delivery.status !== "pending")
+  ));
+  return [...preserved, ...routeDeliveries];
+}
+
 function carIcon(heading = 0) {
   return L.divIcon({
     className: "vehicle-marker-wrap",
@@ -235,6 +244,7 @@ function App() {
   const [navigationStarting, setNavigationStarting] = useState(false);
   const [guidance, setGuidance] = useState(null);
   const [recalculating, setRecalculating] = useState(false);
+  const [statusUpdatingId, setStatusUpdatingId] = useState(null);
   const [gpsUpdatedAt, setGpsUpdatedAt] = useState(null);
   const navigationPoll = useRef(null);
   const navigationPollInProgress = useRef(false);
@@ -364,6 +374,73 @@ function App() {
     setDeliveries((current) => current.filter((d) => d.id !== id));
   };
 
+  const updateDeliveryStatus = async (delivery, status) => {
+    setStatusUpdatingId(delivery.id);
+    try {
+      const updated = await api(`/api/deliveries/${delivery.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ status })
+      });
+      setDeliveries((current) => current.map((item) => item.id === delivery.id ? updated : item));
+      if (route?.id && delivery.route_id === route.id) {
+        const remaining = deliveries.some((item) => item.id !== delivery.id && item.route_id === route.id && item.status === "pending")
+          || status === "pending";
+        if (remaining) {
+          await api(`/api/routes/${route.id}/status`, {
+            method: "POST",
+            body: JSON.stringify({ status: "active" })
+          });
+          const recalc = await api(`/api/routes/${route.id}/recalculate`, {
+            method: "POST",
+            body: JSON.stringify(gps || routeOrigin || start || {})
+          });
+          setRoute(recalc.route);
+          setDeliveries((current) => mergeRouteDeliveries(current, recalc.deliveries, route.id));
+          setGeometry(recalc.geometry);
+          setGuidance(recalc.guidance || null);
+        } else {
+          setGeometry(null);
+          setGuidance(null);
+          await api(`/api/routes/${route.id}/status`, {
+            method: "POST",
+            body: JSON.stringify({ status: "completed" })
+          });
+        }
+      }
+      notify("Status da entrega atualizado.");
+    } catch (error) {
+      notify(`Não foi possível atualizar o status: ${error.message}`);
+    } finally {
+      setStatusUpdatingId(null);
+    }
+  };
+
+  const chooseDeliveryFromMap = async (delivery) => {
+    if (!route?.id || delivery.route_id !== route.id || delivery.status !== "pending" || delivery.id === next?.id) return;
+    const stopNumber = delivery.position || "—";
+    if (!window.confirm(`Deseja ir para a Entrega #${stopNumber} (${delivery.recipient}) agora? A ordem pendente será recalculada a partir desta parada.`)) return;
+    setRecalculating(true);
+    try {
+      const data = await api(`/api/routes/${route.id}/recalculate`, {
+        method: "POST",
+        body: JSON.stringify({
+          ...(gps || routeOrigin || start || {}),
+          deliveryId: delivery.id
+        })
+      });
+      setRoute(data.route);
+      setDeliveries((current) => mergeRouteDeliveries(current, data.deliveries, data.route.id));
+      setGeometry(data.geometry);
+      setGuidance(data.guidance || null);
+      arrivalNotifiedStop.current = null;
+      notify(`Rota atualizada: Entrega #${data.deliveries[0]?.position || stopNumber} será a próxima parada.`);
+    } catch (error) {
+      notify(`Não foi possível recalcular até essa entrega: ${error.message}`);
+    } finally {
+      setRecalculating(false);
+    }
+  };
+
   const importDeliveries = async (event) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -456,7 +533,7 @@ function App() {
         })
       });
       setRoute(data.route);
-      setDeliveries(data.deliveries);
+      setDeliveries((current) => mergeRouteDeliveries(current, data.deliveries, data.route.id));
       setGeometry(data.geometry);
       setRouteOrigin(origin || start);
       setGuidance(data.guidance || null);
@@ -486,7 +563,7 @@ function App() {
         method: "POST",
         body: JSON.stringify(gps || { latitude: next.latitude, longitude: next.longitude })
       });
-      setDeliveries(recalc.deliveries);
+      setDeliveries((current) => mergeRouteDeliveries(current, recalc.deliveries, route.id));
       setGeometry(recalc.geometry);
       setRoute(recalc.route);
       setGuidance(recalc.guidance || null);
@@ -534,7 +611,7 @@ function App() {
     try {
       const data = await api(`/api/routes/${route.id}/recalculate`, { method: "POST", body: JSON.stringify(origin) });
       setRoute(data.route);
-      setDeliveries(data.deliveries);
+      setDeliveries((current) => mergeRouteDeliveries(current, data.deliveries, route.id));
       setGeometry(data.geometry);
       setGuidance(data.guidance || null);
       if (showSuccess) notify("Rota reavaliada pela duração estimada nas vias.");
@@ -613,7 +690,7 @@ function App() {
           });
           if (navigationSession.current !== sessionId) return;
           setRoute(updated.route);
-          setDeliveries(updated.deliveries);
+          setDeliveries((current) => mergeRouteDeliveries(current, updated.deliveries, routeId));
           setGeometry(updated.geometry);
           setGuidance(updated.guidance || null);
         } catch (error) {
@@ -654,7 +731,7 @@ function App() {
         try {
           const data = await api(`/api/routes/${route.id}/recalculate`, { method: "POST", body: JSON.stringify(current) });
           setRoute(data.route);
-          setDeliveries(data.deliveries);
+          setDeliveries((current) => mergeRouteDeliveries(current, data.deliveries, route.id));
           setGeometry(data.geometry);
           setGuidance(data.guidance || null);
         } catch (error) {
@@ -667,7 +744,17 @@ function App() {
     setWatching(true);
   };
 
-  const orderedDeliveries = useMemo(() => [...deliveries].sort((a, b) => (a.position || 999) - (b.position || 999)), [deliveries]);
+  const orderedDeliveries = useMemo(() => [...deliveries].sort((a, b) => {
+    const aInCurrentRoute = route?.id && a.route_id === route.id;
+    const bInCurrentRoute = route?.id && b.route_id === route.id;
+    if (aInCurrentRoute !== bInCurrentRoute) return aInCurrentRoute ? -1 : 1;
+    if (aInCurrentRoute && a.status !== b.status) {
+      if (a.status === "pending") return -1;
+      if (b.status === "pending") return 1;
+    }
+    const positionDifference = (a.position || Number.MAX_SAFE_INTEGER) - (b.position || Number.MAX_SAFE_INTEGER);
+    return positionDifference || a.id - b.id;
+  }), [deliveries, route?.id]);
   const pending = deliveries.filter((d) => d.status === "pending");
   const completed = deliveries.filter((d) => d.status === "completed");
   const next = orderedDeliveries.find((d) => d.status === "pending");
@@ -782,8 +869,13 @@ function App() {
                     {gps && (watching || navigationActive) && <VehicleMarker position={gps} />}
                     {gps && (watching || navigationActive) && <FollowGps position={gps} />}
                     {orderedDeliveries.map((d, i) => d.latitude && d.longitude ? (
-                      <Marker key={d.id} position={[d.latitude, d.longitude]} icon={icon(d.status === "completed" ? "#16a34a" : d.id === next?.id ? "#f97316" : "#64748b", d.status === "completed" ? "✓" : String(i + 1))}>
-                        <Popup><strong>{i + 1}. {d.recipient}</strong><br />{d.address}</Popup>
+                      <Marker
+                        key={d.id}
+                        position={[d.latitude, d.longitude]}
+                        icon={icon(d.status === "completed" ? "#16a34a" : d.id === next?.id ? "#f97316" : "#64748b", d.status === "completed" ? "✓" : String(d.route_id === route?.id && d.position ? d.position : i + 1))}
+                        eventHandlers={{ click: () => chooseDeliveryFromMap(d) }}
+                      >
+                        <Popup><strong>Entrega #{d.route_id === route?.id && d.position ? d.position : i + 1}: {d.recipient}</strong><br />{d.address}{d.status === "pending" && d.route_id === route?.id && d.id !== next?.id && <><br /><small>Clique no marcador para escolher esta entrega como próxima parada.</small></>}</Popup>
                       </Marker>
                     ) : null)}
                     {polyline.length > 1 && <Polyline positions={polyline} pathOptions={{ color: "#2563eb", weight: 5, opacity: 0.85 }} />}
@@ -798,7 +890,8 @@ function App() {
                 {next ? (
                   <div className="next-stop">
                     <div className="next-label"><span>PRÓXIMA ENTREGA</span><b>#{next.position || 1}</b></div>
-                    <h2>{next.recipient}</h2>
+                    <h2>Entrega #{next.position || 1}</h2>
+                    <p className="recipient-name">{next.recipient}</p>
                     <p className="address">⌖ {next.address || `${next.cep}, ${next.number}`}</p>
                     {next.notes && <p className="notes">“{next.notes}”</p>}
                     {navigationActive && (
@@ -882,10 +975,21 @@ function App() {
               <div className="table-head"><span>Ordem</span><span>Destinatário</span><span>Endereço</span><span>Status</span><span></span></div>
               {orderedDeliveries.map((d, i) => (
                 <div className="table-row" key={d.id}>
-                  <span className="order-number">{d.position || i + 1}</span>
+                  <span className="order-number">{d.route_id === route?.id && d.position ? d.position : i + 1}</span>
                   <div><strong>{d.recipient}</strong><small>{d.phone || "Sem telefone"}</small></div>
                   <span>{d.address || `${d.cep}, ${d.number}`}</span>
-                  <span className={`status ${d.status}`}>{d.status === "completed" ? "Concluída" : d.status === "pending" ? "Pendente" : d.status}</span>
+                  <select
+                    className={`status-select ${d.status}`}
+                    value={d.status}
+                    disabled={statusUpdatingId === d.id}
+                    aria-label={`Status da Entrega ${d.position || i + 1}`}
+                    onChange={(event) => updateDeliveryStatus(d, event.target.value)}
+                  >
+                    <option value="pending">Pendente</option>
+                    <option value="completed">Concluída</option>
+                    <option value="failed">Não realizada</option>
+                    <option value="postponed">Adiada</option>
+                  </select>
                   <button className="icon-button danger" onClick={() => removeDelivery(d.id)}>×</button>
                 </div>
               ))}

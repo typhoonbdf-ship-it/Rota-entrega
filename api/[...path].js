@@ -274,7 +274,7 @@ async function findAddress(database, cepInput, numberInput) {
   return result;
 }
 
-async function optimizeRoute(points) {
+async function optimizeRoute(points, preferredFirstStop = null) {
   if (points.length < 2) throw fail("Adicione uma entrega para calcular a rota.");
   if (points.length > 100) throw fail("O serviço gratuito aceita até 99 entregas por cálculo. Divida esta lista em rotas menores.");
   const coordinates = points.map((point) => `${point.longitude},${point.latitude}`).join(";");
@@ -282,8 +282,13 @@ async function optimizeRoute(points) {
   if (table.code !== "Ok" || !table.durations) throw fail("Não foi possível calcular tempos pela malha viária.", 502);
 
   const durations = table.durations;
-  const order = [0];
+  if (
+    preferredFirstStop !== null
+    && (!Number.isInteger(preferredFirstStop) || preferredFirstStop < 1 || preferredFirstStop >= points.length)
+  ) throw fail("A entrega escolhida não pertence às paradas pendentes desta rota.");
+  const order = preferredFirstStop === null ? [0] : [0, preferredFirstStop];
   const remaining = new Set(Array.from({ length: points.length - 1 }, (_, index) => index + 1));
+  if (preferredFirstStop !== null) remaining.delete(preferredFirstStop);
   while (remaining.size) {
     const current = order[order.length - 1];
     const candidates = [...remaining].filter((index) => Number.isFinite(durations[current][index]));
@@ -588,14 +593,28 @@ async function runApi(req, res, database) {
     if (readError) throw fail("Não foi possível carregar a entrega.", 500);
     if (!current) return send(res, 404, { error: "Entrega não encontrada." });
     const delivery = { ...current, ...body };
+    if (!["pending", "completed", "failed", "postponed"].includes(delivery.status)) {
+      return send(res, 400, { error: "Status de entrega inválido." });
+    }
     const { data, error } = await database.from("deliveries").update({
       recipient: delivery.recipient, cep: delivery.cep, number: delivery.number,
       complement: delivery.complement, neighborhood: delivery.neighborhood, city: delivery.city,
       state: delivery.state, phone: delivery.phone, notes: delivery.notes, address: delivery.address,
       latitude: delivery.latitude, longitude: delivery.longitude, priority: delivery.priority ? 1 : 0,
-      position: delivery.position || 0, status: delivery.status
+      position: delivery.position || 0,
+      status: delivery.status,
+      completed_at: delivery.status === "completed" ? (delivery.completed_at || new Date().toISOString()) : null
     }).eq("id", deliveryMatch[1]).eq("user_id", user.id).select("*").single();
     if (error) throw fail("Não foi possível atualizar a entrega.", 500);
+    if (delivery.status !== current.status && current.route_id) {
+      const { error: eventError } = await database.from("route_events").insert({
+        route_id: current.route_id,
+        delivery_id: current.id,
+        event_type: delivery.status,
+        details: { previous_status: current.status, source: "delivery_status_editor" }
+      });
+      if (eventError) throw fail("Status atualizado, mas não foi possível registrar no histórico da rota.", 500);
+    }
     return send(res, 200, data);
   }
 
@@ -741,7 +760,16 @@ async function runApi(req, res, database) {
       .order("position");
     if (pendingError) throw fail("Não foi possível carregar as entregas restantes.", 500);
     if (!pending.length) return send(res, 200, { route, deliveries: [], geometry: null, distance: 0, duration: 0 });
-    const result = await optimizeRoute([origin, ...pending.map((delivery) => ({ latitude: delivery.latitude, longitude: delivery.longitude }))]);
+    const preferredStopIndex = body.deliveryId
+      ? pending.findIndex((delivery) => String(delivery.id) === String(body.deliveryId)) + 1
+      : null;
+    if (body.deliveryId && preferredStopIndex === 0) {
+      return send(res, 400, { error: "A entrega escolhida não está pendente nesta rota." });
+    }
+    const result = await optimizeRoute(
+      [origin, ...pending.map((delivery) => ({ latitude: delivery.latitude, longitude: delivery.longitude }))],
+      preferredStopIndex
+    );
     const updatedGeometry = {
       ...result.geometry,
       origin: {

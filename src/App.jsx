@@ -1,0 +1,654 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from "react-leaflet";
+import L from "leaflet";
+
+const api = async (path, options = {}) => {
+  const token = localStorage.getItem("rota_token");
+  const response = await fetch(path, {
+    ...options,
+    headers: {
+      ...(options.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(options.headers || {})
+    }
+  });
+  if (response.status === 204) return null;
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "Erro na operação.");
+  return data;
+};
+
+const icon = (color, label = "") => L.divIcon({
+  className: "custom-marker",
+  html: `<div style="background:${color}" class="marker-pin">${label}</div>`,
+  iconSize: [34, 42],
+  iconAnchor: [17, 42]
+});
+
+function FitMap({ points }) {
+  const map = useMap();
+  const lastBounds = useRef("");
+  useEffect(() => {
+    const valid = points.filter((p) => Number.isFinite(p?.latitude) && Number.isFinite(p?.longitude));
+    if (!valid.length) return;
+    const signature = valid.map((p) => `${p.latitude},${p.longitude}`).sort().join("|");
+    if (signature === lastBounds.current) return;
+    lastBounds.current = signature;
+    if (valid.length === 1) map.setView([valid[0].latitude, valid[0].longitude], 15);
+    else map.fitBounds(valid.map((p) => [p.latitude, p.longitude]), { padding: [45, 45] });
+  }, [points, map]);
+  return null;
+}
+
+function FollowGps({ position }) {
+  const map = useMap();
+  useEffect(() => {
+    if (position) map.panTo([position.latitude, position.longitude], { animate: true, duration: 0.6 });
+  }, [position?.latitude, position?.longitude, map]);
+  return null;
+}
+
+function carIcon(heading = 0) {
+  return L.divIcon({
+    className: "vehicle-marker-wrap",
+    html: `<div class="vehicle-marker" style="transform:rotate(${heading}deg)">🚗</div>`,
+    iconSize: [42, 42],
+    iconAnchor: [21, 21]
+  });
+}
+
+function VehicleMarker({ position }) {
+  const [displayPosition, setDisplayPosition] = useState(position);
+  const [heading, setHeading] = useState(0);
+  const previous = useRef(position);
+  useEffect(() => {
+    if (!position) return undefined;
+    const from = previous.current || position;
+    const to = position;
+    const deltaLatitude = to.latitude - from.latitude;
+    const deltaLongitude = to.longitude - from.longitude;
+    if (Math.abs(deltaLatitude) + Math.abs(deltaLongitude) > 0.000001) {
+      setHeading((Math.atan2(deltaLongitude, deltaLatitude) * 180) / Math.PI);
+    }
+    const started = performance.now();
+    const duration = 850;
+    let frame;
+    const animate = (now) => {
+      const progress = Math.min((now - started) / duration, 1);
+      setDisplayPosition({
+        latitude: from.latitude + deltaLatitude * progress,
+        longitude: from.longitude + deltaLongitude * progress
+      });
+      if (progress < 1) frame = requestAnimationFrame(animate);
+      else previous.current = to;
+    };
+    frame = requestAnimationFrame(animate);
+    return () => cancelAnimationFrame(frame);
+  }, [position?.latitude, position?.longitude]);
+  if (!displayPosition) return null;
+  return (
+    <Marker position={[displayPosition.latitude, displayPosition.longitude]} icon={carIcon(heading)}>
+      <Popup>Sua posição GPS (rastreamento autorizado)</Popup>
+    </Marker>
+  );
+}
+
+const emptyDelivery = {
+  cep: "", number: ""
+};
+
+function AuthScreen({ onAuth }) {
+  const [mode, setMode] = useState("login");
+  const [form, setForm] = useState({ name: "", email: "", password: "" });
+  const [error, setError] = useState("");
+  const submit = async (event) => {
+    event.preventDefault();
+    setError("");
+    try {
+      const data = await api(`/api/auth/${mode}`, {
+        method: "POST",
+        body: JSON.stringify(form)
+      });
+      localStorage.setItem("rota_token", data.token);
+      onAuth(data.user);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+  return (
+    <main className="auth-shell">
+      <section className="auth-brand">
+        <div className="brand-mark">RI</div>
+        <h1>Rota Inteligente</h1>
+        <p>Planejamento profissional de entregas pelas ruas reais.</p>
+      </section>
+      <form className="auth-card" onSubmit={submit}>
+        <h2>{mode === "login" ? "Acesse sua conta" : "Criar conta"}</h2>
+        {mode === "register" && (
+          <label>Nome<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required /></label>
+        )}
+        <label>E-mail<input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} required /></label>
+        <label>Senha<input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required /></label>
+        {error && <div className="alert error">{error}</div>}
+        <button className="primary full" type="submit">{mode === "login" ? "ENTRAR" : "CRIAR CONTA"}</button>
+        <button type="button" className="link-button" onClick={() => setMode(mode === "login" ? "register" : "login")}>
+          {mode === "login" ? "Criar uma conta" : "Já tenho conta"}
+        </button>
+      </form>
+    </main>
+  );
+}
+
+function App() {
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [theme, setTheme] = useState(localStorage.getItem("rota_theme") || "light");
+  const [activePage, setActivePage] = useState("rota");
+  const [deliveries, setDeliveries] = useState([]);
+  const [start, setStart] = useState(null);
+  const [route, setRoute] = useState(null);
+  const [geometry, setGeometry] = useState(null);
+  const [toast, setToast] = useState("");
+  const [gps, setGps] = useState(null);
+  const [watching, setWatching] = useState(false);
+  const watchId = useRef(null);
+  const lastGpsRecalculation = useRef(null);
+  const recalculationInProgress = useRef(false);
+
+  const [startForm, setStartForm] = useState({ cep: "", number: "" });
+  const [startResults, setStartResults] = useState([]);
+  const [deliveryForm, setDeliveryForm] = useState(emptyDelivery);
+  const [deliveryOpen, setDeliveryOpen] = useState(false);
+  const [deliveryResults, setDeliveryResults] = useState([]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("rota_theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    api("/api/me").then(({ user }) => setUser(user)).catch(() => localStorage.removeItem("rota_token")).finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    Promise.all([api("/api/deliveries"), api("/api/start"), api("/api/routes")]).then(([d, s, routes]) => {
+      setDeliveries(d);
+      setStart(s);
+      if (s) setStartForm({ cep: s.cep || "", number: s.number || "" });
+      const currentRoute = routes.find((item) => item.status === "active")
+        || routes.find((item) => item.status === "planned" && d.some((delivery) => delivery.route_id === item.id && delivery.status === "pending"));
+      if (currentRoute) {
+        setRoute(currentRoute);
+        setGeometry(typeof currentRoute.geometry === "string" ? JSON.parse(currentRoute.geometry) : currentRoute.geometry);
+      }
+    }).catch((err) => notify(err.message));
+  }, [user]);
+
+  useEffect(() => () => {
+    if (watchId.current !== null && navigator.geolocation) navigator.geolocation.clearWatch(watchId.current);
+  }, []);
+
+  const notify = (message) => {
+    setToast(message);
+    setTimeout(() => setToast(""), 4000);
+  };
+
+  const geocode = async (address, destination = "start") => {
+    try {
+      const data = await api("/api/geocode", { method: "POST", body: JSON.stringify(address) });
+      if (!data.results.length) throw new Error("Não localizei o endereço. Confira o CEP e o número.");
+      if (destination === "start") setStartResults(data.results);
+      else setDeliveryResults(data.results);
+      return data.results;
+    } catch (err) {
+      notify(err.message);
+      return [];
+    }
+  };
+
+  const locateStart = async () => {
+    const results = await geocode(startForm, "start");
+    if (results.length === 1 || results[0]?.accuracy === "approximate") {
+      await saveStart(results[0]);
+      if (results[0]?.accuracy === "approximate") notify("Número não localizado no mapa. Marcamos automaticamente o ponto disponível mais próximo da rua.");
+    }
+  };
+
+  const saveStart = async (result) => {
+    try {
+      const saved = await api("/api/start", {
+        method: "POST",
+        body: JSON.stringify({ address: result.address, cep: startForm.cep, number: startForm.number, latitude: result.latitude, longitude: result.longitude })
+      });
+      setStart(saved);
+      setStartResults([]);
+      notify("Local de partida confirmado.");
+    } catch (err) {
+      notify(err.message);
+    }
+  };
+
+  const useGpsStart = () => {
+    if (!navigator.geolocation) return notify("Geolocalização não suportada neste dispositivo.");
+    navigator.geolocation.getCurrentPosition(async (position) => {
+      try {
+        const { latitude, longitude } = position.coords;
+        const data = await api("/api/reverse-geocode", { method: "POST", body: JSON.stringify({ latitude, longitude }) });
+        const result = data.result;
+        await saveStart({ address: result.display_name, latitude, longitude });
+      } catch (err) {
+        notify(err.message);
+      }
+    }, () => notify("Não foi possível obter sua localização. Verifique as permissões."));
+  };
+
+  const locateDelivery = async () => {
+    const results = await geocode(deliveryForm, "delivery");
+    if (results.length === 1 || results[0]?.accuracy === "approximate") {
+      await addDelivery(results[0]);
+      if (results[0]?.accuracy === "approximate") notify("Número não localizado no mapa. Marcamos automaticamente o ponto disponível mais próximo da rua.");
+    }
+  };
+
+  const addDelivery = async (result) => {
+    try {
+      const data = await api("/api/deliveries", {
+        method: "POST",
+        body: JSON.stringify({
+          ...deliveryForm,
+          address: result.address,
+          latitude: result.latitude,
+          longitude: result.longitude
+        })
+      });
+      setDeliveries((current) => [...current, data]);
+      setDeliveryForm(emptyDelivery);
+      setDeliveryResults([]);
+      setDeliveryOpen(false);
+      notify("Entrega cadastrada.");
+    } catch (err) {
+      notify(err.message);
+    }
+  };
+
+  const removeDelivery = async (id) => {
+    await api(`/api/deliveries/${id}`, { method: "DELETE" });
+    setDeliveries((current) => current.filter((d) => d.id !== id));
+  };
+
+  const importDeliveries = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      let matrix;
+      if (file.name.toLowerCase().endsWith(".csv")) {
+        matrix = parseCsv(await file.text());
+      } else {
+        const { default: readXlsxFile } = await import("read-excel-file/browser");
+        matrix = await readXlsxFile(file);
+      }
+      const headers = (matrix[0] || []).map((value) => String(value || "")
+        .normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase());
+      const rows = matrix.slice(1).map((cells, index) => {
+        const normalized = Object.fromEntries(headers.map((header, column) => [header, cells[column]]));
+        const cepDigits = String(normalized.cep || "").replace(/\D/g, "");
+        return {
+          recipient: String(normalized.destinatario || normalized.nome || normalized.recipient || `Entrega ${index + 1}`),
+          cep: cepDigits ? cepDigits.padStart(8, "0") : "",
+          number: String(normalized.numero || normalized.number || "").trim()
+        };
+      }).filter((row) => row.cep.length === 8 && row.number);
+      if (!rows.length) throw new Error("Planilha sem linhas válidas. Use as colunas CEP e Número.");
+      if (rows.length > 100) throw new Error("Importe até 100 entregas por arquivo.");
+      let geocoded = 0;
+      let skipped = 0;
+      for (let index = 0; index < rows.length; index++) {
+        notify(`Importando endereços: ${index + 1}/${rows.length}`);
+        try {
+          const found = await api("/api/geocode", { method: "POST", body: JSON.stringify(rows[index]) });
+          const point = found.results[0];
+          if (!point) {
+            skipped++;
+            continue;
+          }
+          await api("/api/deliveries", {
+            method: "POST",
+            body: JSON.stringify({ ...rows[index], recipient: rows[index].recipient, address: point.address, latitude: point.latitude, longitude: point.longitude })
+          });
+          geocoded++;
+        } catch {
+          skipped++;
+        }
+        if (index < rows.length - 1) await new Promise((resolve) => setTimeout(resolve, 1100));
+      }
+      const deliveriesData = await api("/api/deliveries");
+      setDeliveries(deliveriesData);
+      setDeliveryOpen(false);
+      notify(`${geocoded} entrega(s) importada(s); ${skipped} não localizada(s).`);
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      event.target.value = "";
+    }
+  };
+
+  const generateRoute = async () => {
+    if (!start) return notify("Configure o local de partida.");
+    if (!deliveries.some((d) => d.status === "pending")) return notify("Cadastre ao menos uma entrega pendente.");
+    try {
+      const data = await api("/api/routes/generate", { method: "POST", body: JSON.stringify({ name: `Rota ${new Date().toLocaleDateString("pt-BR")}`, startId: start.id }) });
+      setRoute(data.route);
+      setDeliveries(data.deliveries);
+      setGeometry(data.geometry);
+      await api(`/api/routes/${data.route.id}/status`, { method: "POST", body: JSON.stringify({ status: "active" }) });
+      notify("Rota otimizada pela malha viária.");
+      setActivePage("rota");
+    } catch (err) {
+      notify(err.message);
+    }
+  };
+
+  const completeDelivery = async (status = "completed", reason = "") => {
+    const next = orderedDeliveries.find((d) => d.status === "pending");
+    if (!next || !route) return;
+    try {
+      await api(`/api/routes/${route.id}/complete/${next.id}`, {
+        method: "POST",
+        body: JSON.stringify({ status, reason })
+      });
+      if (status === "completed") {
+        setDeliveries((current) => current.map((d) => d.id === next.id ? { ...d, status: "completed", completed_at: new Date().toISOString() } : d));
+        const recalc = await api(`/api/routes/${route.id}/recalculate`, {
+          method: "POST",
+          body: JSON.stringify(gps || { latitude: next.latitude, longitude: next.longitude })
+        });
+        setDeliveries(recalc.deliveries);
+        setGeometry(recalc.geometry);
+        if (!recalc.deliveries.some((d) => d.status === "pending")) {
+          await api(`/api/routes/${route.id}/status`, { method: "POST", body: JSON.stringify({ status: "completed" }) });
+        }
+      } else {
+        setDeliveries((current) => current.map((d) => d.id === next.id ? { ...d, status } : d));
+      }
+      notify(status === "completed" ? "Entrega concluída. Próxima parada atualizada." : "Entrega marcada como não realizada.");
+    } catch (err) {
+      notify(err.message);
+    }
+  };
+
+  const exportReport = async (routeId) => {
+    try {
+      const response = await fetch(`/api/report/${routeId}`, {
+        headers: { Authorization: `Bearer ${localStorage.getItem("rota_token")}` }
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || "Não foi possível exportar o relatório.");
+      }
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = `rota-${routeId}.csv`;
+      link.click();
+      URL.revokeObjectURL(objectUrl);
+    } catch (error) {
+      notify(error.message);
+    }
+  };
+
+  const toggleGps = () => {
+    if (watching) {
+      if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
+      watchId.current = null;
+      setWatching(false);
+      return;
+    }
+    if (!navigator.geolocation) return notify("Geolocalização não suportada.");
+    watchId.current = navigator.geolocation.watchPosition(async (position) => {
+      const current = { latitude: position.coords.latitude, longitude: position.coords.longitude };
+      setGps(current);
+      const previous = lastGpsRecalculation.current;
+      const distanceFromPrevious = previous
+        ? L.latLng(previous.latitude, previous.longitude).distanceTo([current.latitude, current.longitude])
+        : Number.POSITIVE_INFINITY;
+      const elapsed = previous ? Date.now() - previous.timestamp : Number.POSITIVE_INFINITY;
+      if (route?.id && !recalculationInProgress.current && (distanceFromPrevious >= 200 || elapsed >= 60000)) {
+        lastGpsRecalculation.current = { ...current, timestamp: Date.now() };
+        recalculationInProgress.current = true;
+        try {
+          const data = await api(`/api/routes/${route.id}/recalculate`, { method: "POST", body: JSON.stringify(current) });
+          setDeliveries(data.deliveries);
+          setGeometry(data.geometry);
+        } catch (error) {
+          notify(`GPS atualizado; a rota não pôde ser recalculada: ${error.message}`);
+        } finally {
+          recalculationInProgress.current = false;
+        }
+      }
+    }, () => notify("Não foi possível acompanhar sua localização."), { enableHighAccuracy: true, maximumAge: 10000 });
+    setWatching(true);
+  };
+
+  const orderedDeliveries = useMemo(() => [...deliveries].sort((a, b) => (a.position || 999) - (b.position || 999)), [deliveries]);
+  const pending = deliveries.filter((d) => d.status === "pending");
+  const completed = deliveries.filter((d) => d.status === "completed");
+  const next = orderedDeliveries.find((d) => d.status === "pending");
+  const progress = deliveries.length ? Math.round((completed.length / deliveries.length) * 100) : 0;
+  const routeDistance = route?.distance_meters ? route.distance_meters / 1000 : 0;
+  const routeDuration = route?.duration_seconds ? Math.ceil(route.duration_seconds / 60) : 0;
+  const mapPoints = [
+    start ? { latitude: start.latitude, longitude: start.longitude } : null,
+    ...deliveries.filter((d) => d.latitude && d.longitude).map((d) => ({ latitude: d.latitude, longitude: d.longitude }))
+  ].filter(Boolean);
+  const polyline = geometry?.coordinates?.map(([lng, lat]) => [lat, lng]) || [];
+  const mapOrigin = gps || mapPoints[0];
+
+  const navigate = () => {
+    if (!next) return;
+    window.open(`https://www.google.com/maps/dir/?api=1&destination=${next.latitude},${next.longitude}&travelmode=driving`, "_blank");
+  };
+
+  if (loading) return <div className="loading">Carregando Rota Inteligente…</div>;
+  if (!user) return <AuthScreen onAuth={setUser} />;
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="logo"><div className="brand-mark">RI</div><span>Rota Inteligente</span></div>
+        <nav>
+          <button className={activePage === "rota" ? "active" : ""} onClick={() => setActivePage("rota")}><span>⌖</span>Rota atual</button>
+          <button className={activePage === "entregas" ? "active" : ""} onClick={() => setActivePage("entregas")}><span>▦</span>Entregas</button>
+          <button className={activePage === "historico" ? "active" : ""} onClick={() => setActivePage("historico")}><span>◷</span>Histórico</button>
+        </nav>
+        <div className="sidebar-bottom">
+          <button onClick={() => setTheme(theme === "light" ? "dark" : "light")}>{theme === "light" ? "☾" : "☀"} Tema</button>
+          <button onClick={() => { localStorage.removeItem("rota_token"); setUser(null); }}>↪ Sair</button>
+        </div>
+      </aside>
+
+      <main className="main">
+        {activePage === "rota" && (
+          <>
+            <header className="topbar">
+              <div><p className="eyebrow">Painel do motorista</p><h1>Boa entrega, {user.name.split(" ")[0]}!</h1></div>
+              <div className="top-actions">
+                <button className={`gps-button ${watching ? "active" : ""}`} onClick={toggleGps}>{watching ? "■" : "◎"} {watching ? "Pausar GPS" : "Ativar GPS"}</button>
+                <button className="primary" onClick={generateRoute}>⚡ GERAR ROTA</button>
+              </div>
+            </header>
+
+            <section className="stats">
+              <Stat label="Total" value={deliveries.length} icon="▦" />
+              <Stat label="Concluídas" value={completed.length} icon="✓" tone="green" />
+              <Stat label="Pendentes" value={pending.length} icon="◷" tone="orange" />
+              <Stat label="Distância" value={routeDistance ? `${routeDistance.toFixed(1)} km` : "—"} icon="↗" />
+              <Stat label="Tempo restante" value={routeDuration ? `${routeDuration} min` : "—"} icon="◷" />
+              <Stat label="Progresso" value={`${progress}%`} icon="%" tone="purple" />
+            </section>
+
+            <section className="workspace">
+              <div className="map-card">
+                {mapOrigin ? (
+                  <MapContainer center={[mapOrigin.latitude, mapOrigin.longitude]} zoom={14} scrollWheelZoom={true}>
+                    <TileLayer attribution="&copy; OpenStreetMap" url={import.meta.env.VITE_OSM_TILE_URL || "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"} />
+                    {start && <Marker position={[start.latitude, start.longitude]} icon={icon("#2563eb", "P")}><Popup>Ponto de partida</Popup></Marker>}
+                    {gps && watching && <VehicleMarker position={gps} />}
+                    {gps && watching && <FollowGps position={gps} />}
+                    {orderedDeliveries.map((d, i) => d.latitude && d.longitude ? (
+                      <Marker key={d.id} position={[d.latitude, d.longitude]} icon={icon(d.status === "completed" ? "#16a34a" : d.id === next?.id ? "#f97316" : "#64748b", d.status === "completed" ? "✓" : String(i + 1))}>
+                        <Popup><strong>{i + 1}. {d.recipient}</strong><br />{d.address}</Popup>
+                      </Marker>
+                    ) : null)}
+                    {polyline.length > 1 && <Polyline positions={polyline} pathOptions={{ color: "#2563eb", weight: 5, opacity: 0.85 }} />}
+                    <FitMap points={mapPoints} />
+                  </MapContainer>
+                ) : <div className="map-empty"><span>⌖</span><strong>Seu mapa aparece aqui</strong><small>Informe o CEP e o número do ponto de partida ou de uma entrega.</small></div>}
+              </div>
+
+              <aside className="route-panel">
+                <div className="progress-head"><div><span>Progresso da rota</span><strong>{progress}%</strong></div><div className="progress-track"><div style={{ width: `${progress}%` }} /></div></div>
+                {next ? (
+                  <div className="next-stop">
+                    <div className="next-label"><span>PRÓXIMA ENTREGA</span><b>#{next.position || 1}</b></div>
+                    <h2>{next.recipient}</h2>
+                    <p className="address">⌖ {next.address || `${next.cep}, ${next.number}`}</p>
+                    {next.notes && <p className="notes">“{next.notes}”</p>}
+                    <div className="stop-actions">
+                      <button className="navigate" onClick={navigate}>↗ NAVEGAR ATÉ O DESTINO</button>
+                      <button className="complete" onClick={() => completeDelivery("completed")}>✓ ENTREGA CONCLUÍDA</button>
+                      <div className="failure-actions">
+                        <button onClick={() => completeDelivery("failed", "Destinatário ausente")}>Destinatário ausente</button>
+                        <button onClick={() => completeDelivery("failed", "Endereço não localizado")}>Endereço não localizado</button>
+                        <button onClick={() => completeDelivery("postponed", "Adiada pelo motorista")}>Adiar entrega</button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="empty-next">
+                    <div className="empty-icon">✓</div>
+                    <h2>{deliveries.length ? "Rota concluída" : "Prepare sua rota"}</h2>
+                    <p>{deliveries.length ? "Todas as entregas foram processadas." : "Informe a partida e adicione as entregas."}</p>
+                  </div>
+                )}
+              </aside>
+            </section>
+
+            <section className="start-card">
+              <div className="section-title"><div><p>Configuração</p><h2>Local de Partida</h2></div>{start && <span className="confirmed">✓ Confirmado</span>}</div>
+              <div className="start-grid">
+                <label>CEP<input value={startForm.cep} onChange={(e) => setStartForm({ ...startForm, cep: e.target.value.replace(/\D/g, "").slice(0, 8) })} placeholder="00000-000" inputMode="numeric" /></label>
+                <label>Número<input value={startForm.number} onChange={(e) => setStartForm({ ...startForm, number: e.target.value })} placeholder="123" inputMode="numeric" /></label>
+                <button className="secondary" onClick={locateStart}>⌖ LOCALIZAR</button>
+                <button className="secondary" onClick={useGpsStart}>◎ USAR GPS</button>
+              </div>
+              {startResults.length > 1 && startResults[0]?.accuracy !== "approximate" && <CandidateList results={startResults} onSelect={saveStart} />}
+            </section>
+          </>
+        )}
+
+        {activePage === "entregas" && (
+          <section className="page-section">
+            <header className="page-header"><div><p className="eyebrow">Cadastros</p><h1>Entregas</h1></div><div className="top-actions"><label className="secondary file-button">↑ Importar CSV/Excel<input type="file" accept=".csv,.xlsx" onChange={importDeliveries} /></label><button className="primary" onClick={() => setDeliveryOpen(true)}>+ ADICIONAR ENTREGA</button></div></header>
+            {deliveryOpen && (
+              <div className="delivery-form-card">
+                <div className="section-title"><div><p>Novo cadastro</p><h2>Dados da entrega</h2></div><button className="icon-button" onClick={() => setDeliveryOpen(false)}>×</button></div>
+                <div className="delivery-grid">
+                  <label>CEP<input value={deliveryForm.cep} onChange={(e) => setDeliveryForm({ ...deliveryForm, cep: e.target.value.replace(/\D/g, "").slice(0, 8) })} placeholder="00000-000" inputMode="numeric" /></label>
+                  <label>Número<input value={deliveryForm.number} onChange={(e) => setDeliveryForm({ ...deliveryForm, number: e.target.value })} placeholder="123" inputMode="numeric" /></label>
+                </div>
+                <button className="primary" onClick={locateDelivery}>⌖ LOCALIZAR ENDEREÇO</button>
+                {deliveryResults.length > 1 && deliveryResults[0]?.accuracy !== "approximate" && <CandidateList results={deliveryResults} onSelect={addDelivery} />}
+              </div>
+            )}
+            <div className="delivery-table">
+              <div className="table-head"><span>Ordem</span><span>Destinatário</span><span>Endereço</span><span>Status</span><span></span></div>
+              {orderedDeliveries.map((d, i) => (
+                <div className="table-row" key={d.id}>
+                  <span className="order-number">{d.position || i + 1}</span>
+                  <div><strong>{d.recipient}</strong><small>{d.phone || "Sem telefone"}</small></div>
+                  <span>{d.address || `${d.cep}, ${d.number}`}</span>
+                  <span className={`status ${d.status}`}>{d.status === "completed" ? "Concluída" : d.status === "pending" ? "Pendente" : d.status}</span>
+                  <button className="icon-button danger" onClick={() => removeDelivery(d.id)}>×</button>
+                </div>
+              ))}
+              {!deliveries.length && <div className="empty-table">Nenhuma entrega cadastrada.</div>}
+            </div>
+          </section>
+        )}
+
+        {activePage === "historico" && <HistoryPanel onExport={exportReport} />}
+      </main>
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}
+
+function parseCsv(text) {
+  const delimiter = text.split(/\r?\n/, 1)[0].includes(";") ? ";" : ",";
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let quoted = false;
+  const input = text.replace(/^\uFEFF/, "");
+  for (let index = 0; index < input.length; index++) {
+    const character = input[index];
+    if (character === '"' && quoted && input[index + 1] === '"') {
+      cell += '"';
+      index++;
+    } else if (character === '"') {
+      quoted = !quoted;
+    } else if (character === delimiter && !quoted) {
+      row.push(cell);
+      cell = "";
+    } else if ((character === "\n" || character === "\r") && !quoted) {
+      if (character === "\r" && input[index + 1] === "\n") index++;
+      row.push(cell);
+      if (row.some((value) => String(value).trim())) rows.push(row);
+      row = [];
+      cell = "";
+    } else {
+      cell += character;
+    }
+  }
+  row.push(cell);
+  if (row.some((value) => String(value).trim())) rows.push(row);
+  return rows;
+}
+
+function Stat({ label, value, icon, tone = "blue" }) {
+  return <article className="stat-card"><div className={`stat-icon ${tone}`}>{icon}</div><div><span>{label}</span><strong>{value}</strong></div></article>;
+}
+
+function CandidateList({ results, onSelect }) {
+  return (
+    <div className="candidate-list">
+      <p>Confirme o endereço correto:</p>
+      {results.map((result, i) => <button key={i} onClick={() => onSelect(result)}><strong>⌖ {result.address}</strong><span>Usar este endereço</span></button>)}
+    </div>
+  );
+}
+
+function HistoryPanel({ onExport }) {
+  const [routes, setRoutes] = useState([]);
+  useEffect(() => { api("/api/routes").then(setRoutes).catch(() => setRoutes([])); }, []);
+  return (
+    <section className="page-section">
+      <header className="page-header"><div><p className="eyebrow">Motorista</p><h1>Histórico de rotas</h1></div></header>
+      <div className="history-grid">
+        {routes.map((route) => (
+          <article className="history-card" key={route.id}>
+            <div className="history-icon">◷</div>
+            <div><h3>{route.name}</h3><p>{new Date(route.created_at).toLocaleString("pt-BR")}</p><span>{route.distance_meters ? `${(route.distance_meters / 1000).toFixed(1)} km` : "Distância não disponível"}</span></div>
+            <span className={`status ${route.status}`}>{route.status}</span>
+            <button className="icon-button" onClick={() => onExport(route.id)} title="Exportar relatório">⇩</button>
+          </article>
+        ))}
+        {!routes.length && <div className="empty-table">Nenhuma rota realizada ainda.</div>}
+      </div>
+    </section>
+  );
+}
+
+export default App;

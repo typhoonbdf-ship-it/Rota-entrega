@@ -139,6 +139,51 @@ function MiniNavigationMap({ position, destination, geometry }) {
   );
 }
 
+function RouteChoiceDialog({ delivery, busy, onCancel, onConfirm }) {
+  useEffect(() => {
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape" && !busy) onCancel();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [busy, onCancel]);
+
+  if (!delivery) return null;
+  return (
+    <div
+      className="route-choice-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !busy) onCancel();
+      }}
+    >
+      <section className="route-choice-dialog" role="dialog" aria-modal="true" aria-labelledby="route-choice-title" aria-describedby="route-choice-description">
+        <div className="route-choice-heading">
+          <div className="route-choice-icon">↗</div>
+          <button className="route-choice-close" type="button" onClick={onCancel} disabled={busy} aria-label="Fechar">×</button>
+        </div>
+        <p className="route-choice-eyebrow">ALTERAR PRÓXIMA PARADA</p>
+        <h2 id="route-choice-title">Ir para esta entrega?</h2>
+        <p className="route-choice-description" id="route-choice-description">
+          A rota será recalculada para você seguir primeiro até o destino selecionado.
+        </p>
+        <div className="route-choice-destination">
+          <span className="route-choice-order">#{delivery.position || "—"}</span>
+          <div>
+            <strong>{delivery.recipient}</strong>
+            <span>{delivery.address || `${delivery.cep || ""} ${delivery.number || ""}`}</span>
+          </div>
+        </div>
+        <div className="route-choice-actions">
+          <button type="button" className="secondary" onClick={onCancel} disabled={busy}>Manter rota atual</button>
+          <button type="button" className="primary" onClick={onConfirm} disabled={busy}>
+            {busy ? "RECALCULANDO..." : "SIM, IR PARA ESSA ENTREGA"}
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function AddressPreview({ result }) {
   const approximate = result.accuracy === "approximate";
   return (
@@ -240,6 +285,8 @@ function App() {
   const [routeStartResults, setRouteStartResults] = useState([]);
   const [routeStartPreview, setRouteStartPreview] = useState(null);
   const [routeGenerating, setRouteGenerating] = useState(false);
+  const [deliveryRouteChoice, setDeliveryRouteChoice] = useState(null);
+  const [changingRouteTarget, setChangingRouteTarget] = useState(false);
   const [navigationActive, setNavigationActive] = useState(false);
   const [navigationStarting, setNavigationStarting] = useState(false);
   const [guidance, setGuidance] = useState(null);
@@ -417,8 +464,14 @@ function App() {
 
   const chooseDeliveryFromMap = async (delivery) => {
     if (!route?.id || delivery.route_id !== route.id || delivery.status !== "pending" || delivery.id === next?.id) return;
+    setDeliveryRouteChoice(delivery);
+  };
+
+  const confirmDeliveryRouteChoice = async () => {
+    const delivery = deliveryRouteChoice;
+    if (!delivery || !route?.id) return;
     const stopNumber = delivery.position || "—";
-    if (!window.confirm(`Deseja ir para a Entrega #${stopNumber} (${delivery.recipient}) agora? A ordem pendente será recalculada a partir desta parada.`)) return;
+    setChangingRouteTarget(true);
     setRecalculating(true);
     try {
       const data = await api(`/api/routes/${route.id}/recalculate`, {
@@ -433,10 +486,12 @@ function App() {
       setGeometry(data.geometry);
       setGuidance(data.guidance || null);
       arrivalNotifiedStop.current = null;
+      setDeliveryRouteChoice(null);
       notify(`Rota atualizada: Entrega #${data.deliveries[0]?.position || stopNumber} será a próxima parada.`);
     } catch (error) {
       notify(`Não foi possível recalcular até essa entrega: ${error.message}`);
     } finally {
+      setChangingRouteTarget(false);
       setRecalculating(false);
     }
   };

@@ -49,6 +49,20 @@ function getBody(req) {
   return {};
 }
 
+function getApiPath(req) {
+  const rawUrl = req.url || "/";
+  const pathname = new URL(rawUrl, `https://${req.headers.host || "vercel.app"}`).pathname.replace(/\/+$/, "") || "/";
+  const apiOffset = pathname.indexOf("/api/");
+  if (apiOffset >= 0) return pathname.slice(apiOffset);
+  if (pathname === "/api") return pathname;
+
+  const routeParam = req.query?.path ?? req.query?.slug;
+  const segments = Array.isArray(routeParam) ? routeParam : routeParam ? [routeParam] : [];
+  if (segments.length) return `/api/${segments.join("/")}`;
+
+  return pathname.startsWith("/") ? `/api${pathname}` : `/api/${pathname}`;
+}
+
 function hashPassword(password, salt = randomBytes(16)) {
   const hash = pbkdf2Sync(password, salt, 120000, 32, "sha256");
   return `${salt.toString("base64url")}.${hash.toString("base64url")}`;
@@ -300,7 +314,7 @@ async function optimizeRoute(points) {
 }
 
 async function runApi(req, res, database) {
-  const pathname = new URL(req.url, `https://${req.headers.host || "vercel.app"}`).pathname.replace(/\/+$/, "") || "/";
+  const pathname = getApiPath(req);
   const method = req.method.toUpperCase();
   const body = getBody(req);
 
@@ -329,6 +343,10 @@ async function runApi(req, res, database) {
     }
     const publicUser = { id: user.id, name: user.name, email: user.email, role: user.role };
     return send(res, 200, { token: signToken(publicUser), user: publicUser });
+  }
+
+  if (pathname === "/api/me" && method === "GET" && !req.headers.authorization) {
+    return send(res, 200, { user: null });
   }
 
   const user = await authenticatedUser(req, database);

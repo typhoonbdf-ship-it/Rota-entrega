@@ -293,6 +293,104 @@ async function optimizeRoute(points) {
     remaining.delete(next);
   }
 
+  const routeDuration = (sequence) => sequence.slice(1).reduce((total, pointIndex, index) => {
+    const duration = durations[sequence[index]][pointIndex];
+    return total + (Number.isFinite(duration) ? duration : Number.POSITIVE_INFINITY);
+  }, 0);
+  const segmentsCross = (startA, endA, startB, endB) => {
+    const orientation = (first, second, third) => (
+      (second.longitude - first.longitude) * (third.latitude - first.latitude)
+      - (second.latitude - first.latitude) * (third.longitude - first.longitude)
+    );
+    const first = orientation(startA, endA, startB);
+    const second = orientation(startA, endA, endB);
+    const third = orientation(startB, endB, startA);
+    const fourth = orientation(startB, endB, endA);
+    return first * second < 0 && third * fourth < 0;
+  };
+  const countStopLinkCrossings = (sequence) => {
+    let crossings = 0;
+    for (let first = 0; first < sequence.length - 1; first++) {
+      for (let second = first + 2; second < sequence.length - 1; second++) {
+        if (segmentsCross(
+          points[sequence[first]],
+          points[sequence[first + 1]],
+          points[sequence[second]],
+          points[sequence[second + 1]]
+        )) crossings++;
+      }
+    }
+    return crossings;
+  };
+  const countChangedEdgeCrossings = (sequence, changedEdges) => {
+    let crossings = 0;
+    for (const changedEdge of changedEdges) {
+      for (let edge = 0; edge < sequence.length - 1; edge++) {
+        if (changedEdges.includes(edge) || Math.abs(changedEdge - edge) <= 1) continue;
+        if (segmentsCross(
+          points[sequence[changedEdge]],
+          points[sequence[changedEdge + 1]],
+          points[sequence[edge]],
+          points[sequence[edge + 1]]
+        )) crossings++;
+      }
+    }
+    for (let first = 0; first < changedEdges.length; first++) {
+      for (let second = first + 1; second < changedEdges.length; second++) {
+        const firstEdge = changedEdges[first];
+        const secondEdge = changedEdges[second];
+        if (Math.abs(firstEdge - secondEdge) <= 1) continue;
+        if (segmentsCross(
+          points[sequence[firstEdge]],
+          points[sequence[firstEdge + 1]],
+          points[sequence[secondEdge]],
+          points[sequence[secondEdge + 1]]
+        )) crossings++;
+      }
+    }
+    return crossings;
+  };
+
+  const crossingPenaltySeconds = 120;
+  let currentDuration = routeDuration(order);
+  let currentCrossings = countStopLinkCrossings(order);
+  for (let pass = 0; pass < 5; pass++) {
+    let bestOrder = order;
+    let bestDuration = currentDuration;
+    let bestCrossings = currentCrossings;
+    let bestScore = currentDuration + currentCrossings * crossingPenaltySeconds;
+
+    for (let first = 2; first < order.length - 1; first++) {
+      for (let last = first + 1; last < order.length; last++) {
+        const candidate = [
+          ...order.slice(0, first),
+          ...order.slice(first, last + 1).reverse(),
+          ...order.slice(last + 1)
+        ];
+        const candidateDuration = routeDuration(candidate);
+        if (candidateDuration >= bestScore) continue;
+
+        const changedEdges = [first - 1];
+        if (last < order.length - 1) changedEdges.push(last);
+        const candidateCrossings = currentCrossings
+          - countChangedEdgeCrossings(order, changedEdges)
+          + countChangedEdgeCrossings(candidate, changedEdges);
+        const candidateScore = candidateDuration + candidateCrossings * crossingPenaltySeconds;
+        if (candidateScore + 1 < bestScore) {
+          bestOrder = candidate;
+          bestDuration = candidateDuration;
+          bestCrossings = candidateCrossings;
+          bestScore = candidateScore;
+        }
+      }
+    }
+
+    if (bestOrder === order) break;
+    order.splice(0, order.length, ...bestOrder);
+    currentDuration = bestDuration;
+    currentCrossings = bestCrossings;
+  }
+
   const orderedPoints = order.map((index) => points[index]);
   const routeCoordinates = orderedPoints.map((point) => `${point.longitude},${point.latitude}`).join(";");
   const routeData = await externalJson(`https://router.project-osrm.org/route/v1/driving/${routeCoordinates}?overview=full&geometries=geojson&steps=true`);

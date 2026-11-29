@@ -52,12 +52,18 @@ function getBody(req) {
 function getApiPath(req) {
   const rawUrl = req.url || "/";
   const pathname = new URL(rawUrl, `https://${req.headers.host || "vercel.app"}`).pathname.replace(/\/+$/, "") || "/";
+  const routeParam = req.query?.path ?? req.query?.slug;
+  const segments = Array.isArray(routeParam)
+    ? routeParam.flatMap((segment) => String(segment).split("/"))
+    : routeParam ? String(routeParam).split("/") : [];
+  if (segments.length && decodeURIComponent(pathname).includes("[...path]")) {
+    return `/api/${segments.filter(Boolean).join("/")}`;
+  }
+
   const apiOffset = pathname.indexOf("/api/");
   if (apiOffset >= 0) return pathname.slice(apiOffset);
   if (pathname === "/api") return pathname;
 
-  const routeParam = req.query?.path ?? req.query?.slug;
-  const segments = Array.isArray(routeParam) ? routeParam : routeParam ? [routeParam] : [];
   if (segments.length) return `/api/${segments.join("/")}`;
 
   return pathname.startsWith("/") ? `/api${pathname}` : `/api/${pathname}`;
@@ -628,6 +634,12 @@ export default {
           body = {};
         }
       }
+    }
+
+    const fileRouteMatch = requestUrl.pathname.match(/^\/api\/(?:%5B\.\.\.path%5D|\[\.\.\.path\])\/?$/i);
+    if (fileRouteMatch && !query.path) {
+      const rewrittenPath = requestUrl.searchParams.get("path");
+      if (rewrittenPath) query.path = rewrittenPath.split("/").filter(Boolean);
     }
 
     const req = {

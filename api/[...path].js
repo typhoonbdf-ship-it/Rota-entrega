@@ -345,13 +345,18 @@ async function runApi(req, res, database) {
     return send(res, 200, { token: signToken(publicUser), user: publicUser });
   }
 
-  if (pathname === "/api/me" && method === "GET" && !req.headers.authorization) {
-    return send(res, 200, { user: null });
+  if (pathname === "/api/me" && method === "GET") {
+    if (!req.headers.authorization) return send(res, 200, { user: null });
+    try {
+      const currentUser = await authenticatedUser(req, database);
+      return send(res, 200, { user: currentUser });
+    } catch (error) {
+      if (error.status === 401) return send(res, 200, { user: null });
+      throw error;
+    }
   }
 
   const user = await authenticatedUser(req, database);
-
-  if (pathname === "/api/me" && method === "GET") return send(res, 200, { user });
 
   if (pathname === "/api/geocode" && method === "POST") {
     return send(res, 200, await findAddress(database, body.cep, body.number));
@@ -604,17 +609,80 @@ async function runApi(req, res, database) {
   return send(res, 404, { error: "Rota da API não encontrada." });
 }
 
-export default async function handler(req, res) {
-  res.setHeader("cache-control", "no-store");
-  if (req.method === "OPTIONS") return res.status(204).end();
-  try {
-    const database = getDatabase();
-    return await runApi(req, res, database);
-  } catch (error) {
-    const status = error.status || 500;
-    if (status >= 500) console.error("API request failed:", error.message);
-    return send(res, status, {
-      error: status === 500 ? "Erro interno. Tente novamente." : error.message
+export default {
+  async fetch(request) {
+    const requestUrl = new URL(request.url);
+    const query = {};
+    for (const [key, value] of requestUrl.searchParams) {
+      if (key in query) query[key] = Array.isArray(query[key]) ? [...query[key], value] : [query[key], value];
+      else query[key] = value;
+    }
+
+    let body;
+    if (!["GET", "HEAD"].includes(request.method.toUpperCase())) {
+      const contentType = request.headers.get("content-type") || "";
+      if (contentType.includes("application/json")) {
+        try {
+          body = await request.json();
+        } catch {
+          body = {};
+        }
+      }
+    }
+
+    const req = {
+      url: `${requestUrl.pathname}${requestUrl.search}`,
+      method: request.method,
+      headers: Object.fromEntries(request.headers.entries()),
+      query,
+      body
+    };
+    const responseState = {
+      statusCode: 200,
+      headers: new Headers({ "cache-control": "no-store" }),
+      body: null
+    };
+    const res = {
+      status(code) {
+        responseState.statusCode = code;
+        return this;
+      },
+      json(value) {
+        responseState.headers.set("content-type", "application/json; charset=utf-8");
+        responseState.body = JSON.stringify(value);
+        return this;
+      },
+      send(value) {
+        responseState.body = value;
+        return this;
+      },
+      end() {
+        responseState.body = null;
+        return this;
+      },
+      setHeader(name, value) {
+        responseState.headers.set(name, value);
+      }
+    };
+
+    try {
+      await runApi(req, res, getDatabase());
+    } catch (error) {
+      const status = error.status || 500;
+      if (status >= 500) console.error("API request failed:", error.message);
+      responseState.statusCode = status;
+      responseState.headers.set("content-type", "application/json; charset=utf-8");
+      responseState.body = JSON.stringify({
+        error: status === 500 ? "Erro interno. Tente novamente." : error.message
+      });
+    }
+
+    if (responseState.statusCode === 204 || request.method.toUpperCase() === "HEAD") {
+      return new Response(null, { status: responseState.statusCode, headers: responseState.headers });
+    }
+    return new Response(responseState.body, {
+      status: responseState.statusCode,
+      headers: responseState.headers
     });
   }
-}
+};
